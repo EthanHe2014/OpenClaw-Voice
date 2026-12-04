@@ -15,6 +15,7 @@ A failed resolve comes back as `ok: false` with the reason.
 """
 import json
 import os
+import re
 import subprocess
 
 PLAY = os.path.expanduser("~/bin/ncplay")
@@ -60,11 +61,21 @@ def setup(ctx):
         if not cmd:
             cmd = "play"
             ctx.log("music: no command given, defaulting to play")
-        if cmd in ("play", "resume", "start") and not target:
-            # "liked" is the trigger ncplay understands. The numeric id falls
-            # through to text search, which played an unrelated song.
-            target = "liked"
-            ctx.log("music: no target given, using liked playlist")
+        if cmd in ("play", "resume", "start"):
+            # The router fills target with the words it heard ("like playlist",
+            # "my liked songs"). ncsearch then matches a *different* public
+            # playlist of that name and plays that. Collapse any phrase that is
+            # really "my liked songs" to the ncplay trigger.
+            low = re.sub(r"[^a-z ]", "", target.lower())
+            low = " ".join(w for w in low.split() if w not in ("my", "the", "some", "a"))
+            if low in ("liked", "like", "favorite", "favorites", "favourite",
+                       "favourites", "liked songs", "like songs", "liked playlist",
+                       "like playlist", "liked music", "like music", "playlist",
+                       "songs", "music", "") or low.startswith("liked") \
+                    or low.startswith("like playlist") or low.startswith("like song"):
+                if target:
+                    ctx.log(f"music: treating {target!r} as the liked playlist")
+                target = "liked"
 
         if cmd in ("play", "resume", "start"):
             # No target: the user said only "play some music". Default to their
