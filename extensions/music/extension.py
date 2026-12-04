@@ -61,10 +61,10 @@ def setup(ctx):
             cmd = "play"
             ctx.log("music: no command given, defaulting to play")
         if cmd in ("play", "resume", "start") and not target:
-            liked = (cfg.get("liked_playlist_id") or "").strip()
-            if liked:
-                target = liked
-                ctx.log("music: no target given, using liked playlist")
+            # "liked" is the trigger ncplay understands. The numeric id falls
+            # through to text search, which played an unrelated song.
+            target = "liked"
+            ctx.log("music: no target given, using liked playlist")
 
         if cmd in ("play", "resume", "start"):
             # No target: the user said only "play some music". Default to their
