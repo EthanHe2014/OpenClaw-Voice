@@ -138,8 +138,19 @@ def _whisper_text(wav_path, lang="auto", timeout=60):
             body += audio + f"\r\n--{boundary}--\r\n".encode()
             req = _u.Request(url, data=body, headers={
                 "Content-Type": f"multipart/form-data; boundary={boundary}"})
+            # Read in chunks so a Stop can abandon a long transcription instead
+            # of waiting for the server to finish. The response is small JSON.
             with _u.urlopen(req, timeout=timeout) as r:
-                d = json.loads(r.read().decode("utf-8", "replace"))
+                chunks = []
+                while True:
+                    if _INTERRUPT.is_set() or _SELECT_LATCH.is_set():
+                        add_event("INFO", "stt abandoned (stopped)")
+                        return None
+                    b = r.read(4096)
+                    if not b:
+                        break
+                    chunks.append(b)
+                d = json.loads(b"".join(chunks).decode("utf-8", "replace"))
             return (d.get("text") or "").strip()
         except Exception as e:
             add_event("ERROR", f"whisper server: {type(e).__name__}")
@@ -151,12 +162,28 @@ def _whisper_text(wav_path, lang="auto", timeout=60):
     if not (os.path.exists(model) and os.path.exists(bin_)):
         return None
     try:
-        r = subprocess.run([bin_, "-m", model, "-f", wav_path, "-l", lang,
-                            "-nt", "--no-prints"],
-                           capture_output=True, text=True, timeout=timeout)
-        if r.returncode != 0:
+        # Pollable so Stop kills the child instead of waiting it out.
+        proc = subprocess.Popen([bin_, "-m", model, "-f", wav_path, "-l", lang,
+                                 "-nt", "--no-prints"],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True)
+        _deadline = time.time() + timeout
+        while proc.poll() is None:
+            if _INTERRUPT.is_set() or _SELECT_LATCH.is_set():
+                try: proc.kill()
+                except Exception: pass
+                add_event("INFO", "stt killed (stopped)")
+                return None
+            if time.time() > _deadline:
+                try: proc.kill()
+                except Exception: pass
+                return None
+            time.sleep(0.05)
+        out, _err = proc.communicate()
+        if proc.returncode != 0:
             return None
-        lines = [ln.strip() for ln in (r.stdout or "").splitlines()]
+        r = type("R", (), {"stdout": out, "returncode": proc.returncode})()
+        lines = [ln.strip() for ln in (getattr(r, "stdout", "") or "").splitlines()]
         return " ".join(ln for ln in lines if ln and not ln.startswith(("[", "(")))
     except Exception:
         return None
@@ -265,8 +292,15 @@ def transcribe_multilingual(wav_path):
             t = threading.Thread(target=_work, args=(idx, p, slot), daemon=True)
             t.start()
             threads.append(t)
+        _deadline = time.time() + 90
         for t in threads:
-            t.join(timeout=90)
+            while t.is_alive() and time.time() < _deadline:
+                if _INTERRUPT.is_set() or _SELECT_LATCH.is_set():
+                    add_event("INFO", "multilingual stt abandoned (stopped)")
+                    return ""
+                t.join(timeout=0.05)
+        if _INTERRUPT.is_set() or _SELECT_LATCH.is_set():
+            return ""
         return " ".join(t.strip() for t in texts if t and t.strip())
     finally:
         for p in pieces:
@@ -1261,6 +1295,16 @@ def mic_loop():
                         w.setnchannels(1); w.setsampwidth(2); w.setframerate(RATE)
                         w.writeframes(_utt16.tobytes())
                     text = transcribe_audio(p)
+                    # Stop/Re-listen pressed during STT: nothing was heard on
+                    # purpose, so drop the turn instead of routing a partial.
+                    if _INTERRUPT.is_set() or _SELECT_LATCH.is_set():
+                        add_event("STOP", "turn dropped during transcription")
+                        _SELECT_LATCH.clear()
+                        with LOCK: STATE["state"] = "idle"
+                        continue
+                    if text is None:
+                        with LOCK: STATE["state"] = "idle"
+                        continue
                     with LOCK: STATE["last_transcript"] = text
                     add_event("STT", text or "(empty)")
                     _t_stt = time.time() - _tcap
