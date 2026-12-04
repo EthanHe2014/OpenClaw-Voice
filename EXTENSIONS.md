@@ -1,31 +1,36 @@
 # Spark Extensions — framework design
 
-Status: v0.1 (skeleton). Author: Spark + Ethan.
+Status: v1.0 (18 extensions live, fast path + arg schemas + skills panel shipped).
+Author: Spark + Ethan.
 
 ## Why
 
-Spark today is a voice loop (`spark_web.py`) plus a reminder engine
-(`sparktasks/`). Adding a capability means editing those files — surgery every
-time. OpenMemo was bolted on. We want *many* polished add-ons, so we build one
-loading system and every new capability is a **drop-in folder**, not a patch.
+Spark started as a voice loop (`spark_web.py`) plus a reminder engine
+(`sparktasks/`). Adding a capability meant editing those files — surgery every
+time. OpenMemo was bolted on. Now every capability is a **drop-in folder**, and
+the core stays untouched.
 
-Goal: add a feature by creating `extensions/<name>/` with two files. No edits
-to core. Enable/disable without restarting the whole pipeline.
+Goal: add a feature by creating `extensions/<name>/` with two files. No edits to
+core. Enable/disable without restarting the pipeline.
 
 ## The pipeline (where extensions hook)
 
 ```
-  mic ──► wakeword ──► STT ──►[on_transcript]──► agent (OpenClaw hook)
-                                    │                    │
-                                    │              [on_reply]
-                                    ▼                    ▼
-                              create tasks ──►[task hooks]  speak ──►[on_speak]──► speaker
-                                    │                              │
-                              dashboard events ◄──[ctx.emit]       HTTP routes ◄──[ctx.register_route]
+  mic ──► wakeword ──► STT ──►[on_transcript]──► watcher (qwen2.5:3b)
+                                                    │
+                                       tool_calls ──┤
+                                                    ▼
+                                          bridge: run actions
+                                          ├─ success → [fast path] speak directly
+                                          └─ miss/ambiguous → agent (OpenClaw hook)
+                                                    │
+                                              [on_reply] ──► speaker ──►[on_speak]
+                                                    │
+                              dashboard events ◄──[ctx.emit]   HTTP routes ◄──[ctx.register_route]
 ```
 
-Every box in `[brackets]` is a **hook point**. An extension declares which ones
-it wants in its manifest, and the framework calls it at that moment.
+Extension-owned hook points in `[brackets]`; the registry calls them at those
+moments. An extension declares which ones it wants in its manifest.
 
 ## Extension = a folder
 
@@ -34,7 +39,7 @@ extensions/
   clock/
     extension.json     # manifest: identity, scopes, hooks, config
     extension.py       # code: one setup(ctx) function
-  openmemo/
+  weather/
     extension.json
     extension.py
 ```
@@ -44,162 +49,143 @@ extensions/
 ```json
 {
   "id": "clock",
-  "name": "Clock & Timers",
-  "version": "0.1.0",
-  "description": "Speaks the time, sets quick timers.",
+  "name": "Clock & Time",
+  "version": "0.2.0",
+  "description": "Reports the current time and date as tool output for the agent to speak.",
   "author": "Ethan",
   "entry": "extension.py",
   "enabled": true,
-  "scopes": ["speak", "tasks", "log"],
-  "hooks": ["on_transcript"],
+  "scopes": ["log"],
+  "hooks": ["tools"],
   "config": { "timezone": "Asia/Shanghai" }
 }
 ```
 
-### `extension.py`
+Fields the registry enforces:
+
+| field | required | notes |
+|---|---|---|
+| `id` | yes | must match the folder name; duplicate ids refuse to load |
+| `name` | yes | shown in the dashboard skills panel |
+| `version` | yes | semver-ish string, shown in `/skills` |
+| `description` | yes | one line; the model never sees it, humans do |
+| `entry` | yes | python file inside the folder |
+| `enabled` | no | default `true` |
+| `scopes` | yes | `log`, `net`, `fs`, `mac`, `audio`, `mic` — capability budget |
+| `hooks` | yes | subset of `tools`, `on_transcript`, `on_reply`, `on_speak`, `routes` |
+| `config` | no | per-extension settings, overridable from `spark_config.json` |
+
+### `extension.py` — the `setup(ctx)` contract
 
 ```python
 def setup(ctx):
-    ctx.log("clock extension ready")
-
-    def on_transcript(text, ctx):
-        # return a new string to REWRITE what the agent sees,
-        # or None to leave it untouched.
-        if text.strip().lower() in ("what time is it", "what's the time"):
-            ctx.speak("It's " + ctx.now("%H:%M") + ".")
-            return None
-        return None
-
-    return {"on_transcript": on_transcript}
+    ctx.register_tool(
+        name="clock",
+        description="Get the current time and date.",
+        params={"type": "object", "properties": {}},
+        handler=run,
+        fast=True,            # sentence is fully determined by the data
+    )
 ```
 
-`setup(ctx)` returns a dict of `{hook_name: callable}`. That's the whole
-contract. Simple, testable, no magic.
+`ctx` gives you: `register_tool`, `register_route`, `emit` (dashboard event),
+`log`, `config`, and `paths`.
 
-## Hook points
+## Tools, not chat
 
-| Hook | Called with | Return | Use for |
-|---|---|---|---|
-| `on_startup` | `ctx` | — | load models, open files, warm caches |
-| `on_shutdown` | `ctx` | — | flush, close, save |
-| `on_transcript` | `(text, ctx)` | `str` or `None` | rewrite/pre-empt STT before the agent (commands, translation, wake filters) |
-| `on_reply` | `(text, ctx)` | `str` or `None` | postprocess the agent's reply before speech (cleanup, tone, length) |
-| `on_speak` | `(text, ctx)` | — | side-effects when something is spoken (ducking, logging) |
-| `on_task_created` | `(task, ctx)` | — | react when the engine schedules a reminder |
-| `tools` | `(ctx)` | `list[dict]` | expose callable tools to the agent |
+The single most important rule. A tool:
 
-Rule: **a hook may rewrite text but must never block or crash the pipeline.**
-The loader wraps every call in try/except and logs a failure as an event; the
-voice loop never dies because one extension broke.
+- takes typed args, returns `{"ok": true, "data": {...}}`
+- **never** asks the user a question
+- **never** consumes a conversation turn
+- **never** speaks unless it declares `fast: true`
 
-## The context object (`ctx`)
+The model sees only the tool name, description, and JSON schema — so the
+description has to be written for a router, not for a human reading docs.
 
-What every extension is handed — the *only* way it touches Spark:
+### Arg schemas (shipped)
 
-| Member | Meaning |
+The registry validates every arg before the handler runs:
+
+| type | accepts | example |
+|---|---|---|
+| `string` | str | `"kitchen"` |
+| `number` | int/float or numeric string | `"5"` → `5` |
+| `enum` | one of `values` | `"today"` |
+| `date` | relative phrase or ISO date, resolved by the runner | `"tomorrow"` |
+| `duration` | number + unit, normalized to seconds | `"5 min"` |
+
+A bad arg is a **route failure**, surfaced on the dashboard and in
+`voice_routes.jsonl` — never a silent no-op.
+
+## Fast path
+
+A tool normally returns `data` and lets the composer model phrase the reply.
+When the tool's own output fully determines the sentence — a computed value, the
+clock, a dice roll, weather it just fetched — it returns `speak` alongside `data`
+and declares `"fast": True`.
+
+```python
+return {"ok": True, "data": {"expr": expr, "value": value},
+        "speak": f"That's {value}."}
+```
+
+When every action in a route is `fast` and succeeded, the runner speaks those
+lines directly and **the composer model call is skipped**, cutting one of the two
+model round-trips out of the turn (~2s instead of ~4s, measured).
+
+The rule that keeps it safe: only take the fast path when the sentence is fully
+determined by data the tool holds. A tool that would have to *interpret*
+(translation nuance, a summary, anything judgemental) must return `data` only,
+so the composer writes it from the real result.
+
+## Scopes are the security model
+
+| scope | grants |
 |---|---|
-| `ctx.id`, `ctx.name`, `ctx.config` | identity + merged config from the manifest |
-| `ctx.log(msg)` | write to the dashboard event feed (as INFO) |
-| `ctx.data_dir` | private folder for this extension (`data/extensions/<id>/`) |
-| `ctx.speak(text)` | queue text through Spark's TTS (English) |
-| `ctx.ask_agent(text)` | ask the real Spark agent, get the reply (for tool-style extensions) |
-| `ctx.emit(kind, detail)` | push an event to the dashboard |
-| `ctx.now(fmt)` | current local time by Spark's clock |
-| `ctx.register_route(path, handler)` | add `GET /ext/<id>/<path>` to the dashboard server |
-| `ctx.create_task(content, time, speak)` | schedule a reminder (drops a JSON file into `voice_inbox/`) |
-| `ctx.get_state(key)` / `ctx.set_state(key, val)` | per-extension key/value store (persisted) |
+| `log` | write to the dashboard event feed and route log |
+| `net` | outbound HTTP (weather, search, mail) |
+| `fs` | read/write inside the project dir |
+| `mac` | `osascript`, `screencapture`, `pmset` — the OS surface |
+| `audio` | play sounds, control output volume |
+| `mic` | **never granted to extensions** — the loop owns it |
 
-Extensions get **capabilities, not access**. They can't read arbitrary files or
-hit the network unless we grow the context to allow it — which is the point.
+An extension that declares a scope it never uses should lose it. An extension
+that needs `mic` shouldn't exist.
 
-## Scopes (permissions)
+## Failure visibility (shipped)
 
-The manifest declares what it needs; the loader enforces:
+A skill failure produces a dashboard event **and** a `voice_routes.jsonl` record
+with `ok: false` and the reason. The user sees "that didn't work" instead of
+silence, and the log is minable for few-shot tuning.
 
-- `speak` — may call `ctx.speak`
-- `agent` — may call `ctx.ask_agent`
-- `tasks` — may call `ctx.create_task`
-- `network` — outbound HTTP (not exposed to extensions yet; needs a host allowlist)
-- `files` — read/write outside its own `data_dir` (off by default)
-- `log` — dashboard events
+## Hot reload (shipped)
 
-An extension that calls something outside its scopes gets a logged warning and
-a no-op, not a crash. Keeps a random extension from silently joining your Wi-Fi.
+Drop a folder in, and the registry picks it up within one scan cycle — no restart,
+no dropped mic.
 
-> Note: no tool in the roadmap currently needs `network`. The tools that looked
-> like they would (weather, translation, web search, mail) are left unchecked
-> until a host HTTP capability exists, so nothing ships with a scope it cannot
-> actually use.
+## Built-in extensions (18)
 
-## Tool arg schemas
-
-A tool declares each arg it accepts; the registry **enforces the declared type**
-when a route is executed, so a skill never runs on garbage. Supported `type`s:
-
-| `type` | Accepts | Coerced to |
-|---|---|---|
-| `string` | text (numbers are stringified) | `str` |
-| `number` | number, or a numeric string (e.g. `"42"`) | `int`/`float` |
-| `bool` | `true`/`false`, `yes`/`no`, `1`/`0` | `bool` |
-| `enum` | one of `values` | unchanged |
-| `duration` | a phrase (`"5 minutes"`) or seconds | unchanged |
-| `date` | a date/time phrase (`"3pm"`, `"tomorrow 9am"`) | resolved to an absolute local value (see below) |
-
-A declared `date` arg is not just validated — the runner **resolves it** from the
-phrase to an absolute local value before the skill is called, so the skill stays
-dumb (it never parses natural language). The arg may set `"mode"`:
-
-| `mode` | Output | Example (`now` = Mon 2026-10-12 21:10) |
-|---|---|---|
-| `datetime` (default) | `YYYY-MM-DD HH:MM` | `"tomorrow at 9am"` → `2026-10-13 09:00` |
-| `date` | `YYYY-MM-DD` | `"monday"` → `2026-10-19` |
-| `time` | `HH:MM` | `"noon"` → `12:00` |
-
-Rules (offline, stdlib, deterministic — `sparkext/dates.py`): relative
-(`"in 20 minutes"`) resolves from now; a bare hour is guessed by era (1-7 → pm,
-8-11 → am); a weekday means the NEXT occurrence; a time-only phrase already past
-today rolls to tomorrow; a day with no clock time defaults to `00:00`. An
-unparseable phrase is reported as `invalid_args` with the offending arg name, so
-the skill never runs on garbage.
-
-`required: true` marks an arg that must be present. The model normalizes spoken
-words to the right type (the TOOL stays dumb); the registry only rejects values
-that are clearly wrong (`invalid_args`) or absent (`missing_args`), and a failed
-arg check is reported with the offending arg name + a human detail.
-
-## Isolation & failure
-
-- Each extension loads in-process (simple, fast, and fine for locally-authored
-  code). No sandbox yet — that's a later tier.
-- Every hook invocation is guarded: one bad extension logs an error and is
-  skipped for that call; the pipeline continues.
-- An extension that throws on `setup` is marked **failed** and disabled, with
-  the reason shown on the dashboard.
-
-## Hot reload
-
-The loader watches the `extensions/` directory (poll on a timer). Dropping a new
-folder or editing a manifest loads/unloads it while Spark runs — no restart. Same
-mechanism as the mic hot-swap we already built.
-
-## Dashboard
-
-A new **Extensions** panel lists every extension: name, version, enabled state,
-scopes, and hooks it provides. Toggle on/off from there. Failure reasons show
-inline. (The Control UI widget can render this read-only.)
-
-## Build order
-
-1. **Loader + manifest + context** (`sparkext/` package) — the engine. *(done)*
-2. **Reference extension** (`extensions/clock/`) — proves the contract end to end. *(done)*
-3. **Wire hooks into `spark_web.py`** — call `on_transcript` before `ask_spark`,
-   `on_reply` before `speak`, `on_speak` inside `speak`. *(done — touches the live loop)*
-4. **Port OpenMemo** into `extensions/openmemo/` as the big reference. *(todo)*
-5. **Extensions dashboard panel** + enable/disable toggle. *(todo)*
-
-Ported tools so far (all tools-only, return `data`, never speak): clock,
-calculator, music, notes, todo, dice, timer, appcontrol, volume, clipboard,
-unitconv, screenshot, spelling, reminder, systemstats.
+| id | version | tool | scopes |
+|---|---|---|---|
+| clock | 0.2.0 | `clock()` | log |
+| calculator | 0.2.0 | `calc(expr)` | log |
+| timer | 0.1.0 | `timer(duration, label)` | log |
+| reminder | 0.1.0 | `reminder(content, when)` | log |
+| dailybrief | 0.1.0 | `brief()` | log, net |
+| weather | 0.1.0 | `weather(city)` | net |
+| music | 0.3.0 | `music(play/stop/volume)` | audio, net |
+| volume | 0.1.0 | `sysvolume(set/up/down/mute)` | audio, mac |
+| appcontrol | 0.1.0 | `app(open/quit/focus)` | mac |
+| screenshot | 0.1.0 | `screenshot(mode, path)` | mac, fs |
+| systemstats | 0.1.0 | `stats(disk/battery/mem)` | mac |
+| clipboard | 0.1.0 | `clipboard(read/write)` | mac |
+| notes | 0.1.0 | `note(add/list/read)` | fs |
+| todo | 0.1.0 | `todo(add/list/done)` | fs |
+| dice | 0.1.0 | `random(dice/coin/pick)` | log |
+| unitconv | 0.1.0 | `convert(value, from, to)` | log |
+| translation | 0.1.0 | `translate(text, to)` | log |
+| spelling | 0.1.0 | `spell(word)` | mac |
 
 ## Non-goals (for now)
 

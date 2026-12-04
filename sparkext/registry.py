@@ -113,15 +113,21 @@ def _validate_args(spec, args, now=None):
     skill stays dumb and never parses natural language. `now` is injectable for
     deterministic tests; it defaults to the wall clock.
     """
+    # A model that emits every declared field may fill an unset arg with null
+    # (observed: weather(city=null) for "what's the weather today"). null always
+    # means "not given": drop it BEFORE the missing check, so a required arg that
+    # is null is reported as missing_args (the model then asks for it) rather than
+    # rejected as invalid_args, which escalated the whole turn to the agent.
+    clean = {k: v for k, v in args.items() if v is not None}
     missing = [k for k, v in spec.items()
-               if v.get("required") and k not in args]
+               if v.get("required") and k not in clean]
     if missing:
         return False, {"error": "missing_args", "missing": missing}, None
-    coerced = dict(args)
+    coerced = dict(clean)
     for name, vspec in spec.items():
-        if name not in args:
+        if name not in clean:
             continue
-        ok, val, err = _coerce_arg(vspec, name, args[name])
+        ok, val, err = _coerce_arg(vspec, name, clean[name])
         if not ok:
             return False, err, None
         coerced[name] = val

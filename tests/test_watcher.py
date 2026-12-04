@@ -258,3 +258,184 @@ def test_no_backup_keeps_old_error_note(monkeypatch):
 
 def test_backup_matching_primary_is_dropped():
     assert Watcher(model="m", backups=["m", "other"]).backups == ["other"]
+
+
+# --- native tool calling (the primary routing path) --------------------------
+
+def _fake_tools_urlopen(tool_calls=None, content=""):
+    """Fake Ollama that answers with tool_calls (or prose content)."""
+    def _open(req, timeout=None):
+        url = req.full_url if hasattr(req, "full_url") else str(req)
+        if url.endswith("/api/tags"):
+            return _Resp({"models": []})
+        msg = {}
+        if tool_calls:
+            msg["tool_calls"] = [{"function": c} for c in tool_calls]
+        msg["content"] = content
+        return _Resp({"message": msg})
+    return _open
+
+
+def _call(name, **args):
+    return {"name": name, "arguments": args}
+
+
+def test_tool_calls_route_to_the_named_skill(monkeypatch):
+    monkeypatch.setattr(watcher_mod.urllib.request, "urlopen",
+                        _fake_tools_urlopen([_call("calculator", expr="47*89")]))
+    r = Watcher().route("what's 47 times 89", SKILLS)
+    assert [a["skill"] for a in r["actions"]] == ["calculator"]
+    assert r["actions"][0]["args"] == {"expr": "47*89"}
+    # the skills cover the whole request, so the turn ends locally
+    assert r["answer"] is True and r["chat"] is False
+
+
+def test_needs_agent_escalates_with_no_actions(monkeypatch):
+    monkeypatch.setattr(watcher_mod.urllib.request, "urlopen",
+                        _fake_tools_urlopen([_call("needs_agent")]))
+    r = Watcher().route("tell me a joke", SKILLS)
+    assert r["actions"] == []
+    assert r["chat"] is True and r["answer"] is False
+    assert "needs_agent" in r["notes"]
+
+
+def test_skill_plus_needs_agent_runs_skill_and_escalates(monkeypatch):
+    """A mixed turn: still run the skill, but let the agent finish the rest."""
+    monkeypatch.setattr(watcher_mod.urllib.request, "urlopen",
+                        _fake_tools_urlopen([_call("calculator", expr="20*20"),
+                                             _call("needs_agent")]))
+    r = Watcher().route("what's 20 times 20 and tell me a joke", SKILLS)
+    assert [a["skill"] for a in r["actions"]] == ["calculator"]
+    assert r["chat"] is True            # escalate
+    assert r["answer"] is False         # local skills do not cover it all
+    assert "escalating" in r["notes"]
+
+
+def test_no_calls_no_content_hands_the_turn_to_the_agent(monkeypatch):
+    monkeypatch.setattr(watcher_mod.urllib.request, "urlopen",
+                        _fake_tools_urlopen(None, content=""))
+    r = Watcher().route("hmm", SKILLS)
+    assert r["actions"] == [] and r["chat"] is True
+
+
+def test_prose_without_calls_does_not_invent_a_route(monkeypatch):
+    """If the model ignores the schema and just talks, route nothing."""
+    monkeypatch.setattr(watcher_mod.urllib.request, "urlopen",
+                        _fake_tools_urlopen(None, content="Sure thing, boss!"))
+    r = Watcher().route("do something", SKILLS)
+    assert r["actions"] == [] and r["chat"] is True
+
+
+def test_legacy_json_body_still_routes(monkeypatch):
+    """A model without tool support keeps working via the JSON path."""
+    payload = {"intent": "skill", "confidence": 1.0, "chat": False,
+               "answer": True,
+               "actions": [{"skill": "calculator", "args": {"expr": "2+2"}}]}
+    monkeypatch.setattr(watcher_mod.urllib.request, "urlopen",
+                        _fake_tools_urlopen(None, content=json.dumps(payload)))
+    r = Watcher().route("what's 2 plus 2", SKILLS)
+    assert [a["skill"] for a in r["actions"]] == ["calculator"]
+    assert r["answer"] is True and r["chat"] is False
+
+
+def test_unknown_tool_name_is_never_run(monkeypatch):
+    monkeypatch.setattr(watcher_mod.urllib.request, "urlopen",
+                        _fake_tools_urlopen([_call("ghost")]))
+    r = Watcher().route("summon a ghost", SKILLS)
+    assert r["actions"] == []
+
+
+def test_string_encoded_arguments_are_parsed(monkeypatch):
+    """Ollama may hand back arguments as a JSON string."""
+    calls = [{"name": "calculator", "arguments": '{"expr": "6*7"}'}]
+    monkeypatch.setattr(watcher_mod.urllib.request, "urlopen",
+                        _fake_tools_urlopen(calls))
+    r = Watcher().route("what's 6 times 7", SKILLS)
+    assert r["actions"][0]["args"] == {"expr": "6*7"}
+
+
+def test_request_sends_tools_context_and_keep_alive(monkeypatch):
+    seen = {}
+
+    def _open(req, timeout=None):
+        url = req.full_url if hasattr(req, "full_url") else str(req)
+        if url.endswith("/api/tags"):
+            return _Resp({"models": []})
+        seen["body"] = json.loads(req.data.decode())
+        return _Resp({"message": {"content": ""}})
+
+    monkeypatch.setattr(watcher_mod.urllib.request, "urlopen", _open)
+    Watcher(num_ctx=8192, keep_alive="12h").route("hi", SKILLS)
+    body = seen["body"]
+    assert body["options"]["num_ctx"] == 8192
+    assert body["keep_alive"] == "12h"
+    names = [t["function"]["name"] for t in body["tools"]]
+    assert "calculator" in names and watcher_mod.NEEDS_AGENT in names
+    # "format" (the old forced-JSON schema) must NOT be sent on the tool path
+    assert "format" not in body
+
+
+def test_tool_specs_translate_arg_types():
+    specs = watcher_mod._to_tool_specs([
+        {"name": "clock", "description": "t", "args": {
+            "what": {"type": "enum", "values": ["time", "date"]},
+            "level": {"type": "number", "required": True},
+            "label": {"type": "string"}}},
+    ])
+    fn = specs[0]["function"]
+    assert fn["parameters"]["properties"]["what"]["enum"] == ["time", "date"]
+    assert fn["parameters"]["properties"]["level"]["type"] == "number"
+    assert fn["parameters"]["required"] == ["level"]
+
+
+# --- music target grounding -------------------------------------------------
+# Small models copy an argument from the PREVIOUS turn into the current one.
+# Observed live: "play soft sleeping music" then "play some music" -> the router
+# re-emitted target "soft sleeping music", so the user kept hearing the old
+# choice and was told that is what they asked for. The prompt could not stop it;
+# the router drops a target that is not in the current transcript.
+
+MUSIC_SKILLS = [
+    {"name": "music", "description": "Control music", "args": {
+        "command": {"type": "enum", "values": ["play", "stop", "volume"],
+                    "required": True},
+        "target": {"type": "string"},
+        "level": {"type": "number"}}},
+]
+
+
+def test_music_target_from_an_earlier_turn_is_dropped(monkeypatch):
+    monkeypatch.setattr(watcher_mod.urllib.request, "urlopen",
+                        _fake_tools_urlopen([_call("music", command="play",
+                                                   target="soft sleeping music")]))
+    r = Watcher().route("play some music", MUSIC_SKILLS,
+                        history=["play soft sleeping music"])
+    args = r["actions"][0]["args"]
+    assert "target" not in args, "stale target from history must not survive"
+    assert args["command"] == "play"
+
+
+def test_music_target_named_this_turn_is_kept(monkeypatch):
+    monkeypatch.setattr(watcher_mod.urllib.request, "urlopen",
+                        _fake_tools_urlopen([_call("music", command="play",
+                                                   target="soft sleeping music")]))
+    r = Watcher().route("I want to listen to some soft sleeping music",
+                        MUSIC_SKILLS)
+    assert r["actions"][0]["args"]["target"] == "soft sleeping music"
+
+
+def test_music_target_kept_when_user_refers_back(monkeypatch):
+    monkeypatch.setattr(watcher_mod.urllib.request, "urlopen",
+                        _fake_tools_urlopen([_call("music", command="play",
+                                                   target="菊次郎的夏天")]))
+    r = Watcher().route("play that again", MUSIC_SKILLS,
+                        history=["play 菊次郎的夏天"])
+    assert r["actions"][0]["args"]["target"] == "菊次郎的夏天"
+
+
+def test_music_liked_target_is_never_stripped(monkeypatch):
+    monkeypatch.setattr(watcher_mod.urllib.request, "urlopen",
+                        _fake_tools_urlopen([_call("music", command="play",
+                                                   target="liked")]))
+    r = Watcher().route("play some music", MUSIC_SKILLS)
+    assert r["actions"][0]["args"]["target"] == "liked"

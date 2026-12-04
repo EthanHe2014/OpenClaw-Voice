@@ -43,14 +43,15 @@ DEFAULTS = {
     # --- speech-to-text ---
     # engine: "macos" (Apple Speech framework, macOS only) or "whisper"
     "stt_engine": "macos",
-    "stt_language": "en",
+    "stt_language": "auto",      # "auto" = English+Chinese in one message (whisper)
     "whisper_bin": "whisper-cli",
     "whisper_model": "models/ggml-base.bin",
     "sr_bin": "sr_test",            # compiled Apple-Speech helper (macOS engine)
     "sr_model_dir": "",             # optional sherpa-onnx streaming model dir
 
     # --- text-to-speech ---
-    "voice": "en-US-AvaNeural",     # edge-tts voice
+    "voice": "en-US-AvaNeural",     # edge-tts voice, primary language
+    "voice_zh": "zh-CN-XiaoxiaoNeural",  # secondary language, used per-run
     "tts_fallback": "say",          # "say" (macOS) or "espeak" (linux), "" to disable
 
     # --- OpenClaw bridge ---
@@ -62,8 +63,19 @@ DEFAULTS = {
     "reply_file": "voice_reply.txt",
 
     # --- watcher router (local skill-router LLM) ---
+    "extensions_enabled": True,          # false = no skills; every turn goes to OpenClaw
     "watcher_model": "qwen2.5:7b",       # primary Ollama model for the router
     "watcher_backup_models": [],          # tried in order if the primary errors
+    "watcher_num_ctx": 8192,              # context window (Ollama defaults to 4096)
+    "watcher_keep_alive": "12h",         # keep the model resident between turns
+    "watcher_timeout": 60.0,              # per-call timeout, seconds
+
+    # --- music ducking (fade music down while Spark speaks) ---
+    # Read by ncduck_watch.py. Fade speed = duck_step / duck_poll percent per
+    # second (2 per 25ms = 80%/s), so keep step small for a smooth slide.
+    "duck_level": 22,
+    "duck_step": 2,
+    "duck_poll": 0.025,
 
     # --- optional HTTP proxy for edge-tts / downloads ---
     "proxy": "",
@@ -81,12 +93,20 @@ ENV_MAP = {
     "SPARK_SR_BIN": "sr_bin",
     "SPARK_SR_MODEL_DIR": "sr_model_dir",
     "SPARK_VOICE": "voice",
+    "SPARK_VOICE_ZH": "voice_zh",
     "SPARK_GATEWAY_URL": "gateway_url",
     "SPARK_HOOK_PATH": "hook_path",
     "SPARK_AGENT_ID": "agent_id",
     "SPARK_SESSION_KEY": "session_key",
+    "SPARK_EXTENSIONS_ENABLED": "extensions_enabled",
     "SPARK_WATCHER_MODEL": "watcher_model",
     "SPARK_WATCHER_BACKUP_MODELS": "watcher_backup_models",
+    "SPARK_WATCHER_NUM_CTX": "watcher_num_ctx",
+    "SPARK_WATCHER_KEEP_ALIVE": "watcher_keep_alive",
+    "SPARK_WATCHER_TIMEOUT": "watcher_timeout",
+    "SPARK_DUCK_LEVEL": "duck_level",
+    "SPARK_DUCK_STEP": "duck_step",
+    "SPARK_DUCK_POLL": "duck_poll",
     "SPARK_PROXY": "proxy",
 }
 
@@ -94,12 +114,22 @@ _PATH_KEYS = {"wake_model", "whisper_model", "sr_bin", "sr_model_dir", "reply_fi
 
 
 def _coerce(key, raw):
-    if key in ("mic_index_fallback", "force_mic_index", "port"):
+    if key in ("mic_index_fallback", "force_mic_index", "port", "watcher_num_ctx"):
         try:
             return int(raw)
         except (TypeError, ValueError):
             return raw
-    if key in ("wake_threshold", "max_utter_s"):
+    if key in ("wake_threshold", "max_utter_s", "watcher_timeout"):
+        try:
+            return float(raw)
+        except (TypeError, ValueError):
+            return raw
+    if key in ("duck_level", "duck_step"):
+        try:
+            return int(float(raw))
+        except (TypeError, ValueError):
+            return raw
+    if key == "duck_poll":
         try:
             return float(raw)
         except (TypeError, ValueError):
@@ -113,6 +143,10 @@ def _coerce(key, raw):
         if isinstance(raw, str):
             return [m.strip() for m in raw.split(",") if m.strip()]
         return raw
+    if key == "extensions_enabled":
+        if isinstance(raw, str):
+            return raw.strip().lower() not in ("0", "false", "no", "off", "")
+        return bool(raw)
     return raw
 
 

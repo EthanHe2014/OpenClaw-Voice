@@ -468,3 +468,29 @@ def test_depends_on_none_is_normal():
     ], "chat": True}
     res = r.run_route(route, _Mgr(["calc"]))
     assert res["handled"] == ["calc", "calc"] and not res["failures"]
+
+
+def test_null_optional_arg_is_treated_as_absent():
+    """A model may fill an unset optional arg with null; that is not an error.
+
+    Observed with tool calling: music(command='stop') came back as
+    {command:'stop', target:null, level:null} and was rejected as
+    "target must be a string", so a perfectly good command never ran.
+    """
+    from sparkext.registry import _validate_args
+
+    spec = {"command": {"type": "enum", "required": True,
+                        "values": ["play", "stop", "volume"]},
+            "target": {"type": "string", "required": False},
+            "level": {"type": "number", "required": False}}
+    ok, err, coerced = _validate_args(spec, {"command": "stop",
+                                             "target": None, "level": None})
+    assert ok is True and err is None
+    assert coerced == {"command": "stop"}          # nulls dropped
+
+    # a REQUIRED arg given as null means "not given" -> ask for it, not a type
+    # error. Treating it as invalid_args escalated the whole turn to the agent
+    # (observed live: weather(city=null) for "what's the weather today").
+    ok2, err2, _ = _validate_args(spec, {"command": None})
+    assert ok2 is False and err2["error"] == "missing_args"
+    assert err2["missing"] == ["command"]

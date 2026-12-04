@@ -1,0 +1,16 @@
+{
+  "id": "dailybrief",
+  "name": "Daily Brief",
+  "version": "0.1.0",
+  "description": "One-shot morning rundown: clock + weather + pending tasks, returned as data for the agent to speak.",
+  "author": "Ethan",
+  "entry": "extension.py",
+  "enabled": true,
+  "scopes": ["network", "log"],
+  "hooks": ["tools"],
+  "config": {
+    "city": "Shanghai",
+    "task_limit": 8,
+    "timeout": 6
+  }
+}

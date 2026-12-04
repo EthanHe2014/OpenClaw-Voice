@@ -10,6 +10,15 @@ it and writes the words.
 import time
 
 
+def _spoken(hhmm):
+    """'10:07' -> 'ten oh seven' is overkill; '10 07' reads fine via TTS.
+
+    Only the leading zero on the hour is stripped so TTS does not say 'oh ten'.
+    """
+    h, _, m = (hhmm or "").partition(":")
+    return f"{int(h)}:{m}" if h.isdigit() else hhmm
+
+
 def setup(ctx):
     ctx.log("clock ready")
 

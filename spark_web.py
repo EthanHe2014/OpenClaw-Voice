@@ -8,7 +8,7 @@ the page polls.
 
 Run: ./.venv/bin/python spark_web.py
 """
-import os, sys, json, time, threading, subprocess, tempfile, wave, re, urllib.parse, sqlite3
+import os, sys, json, time, threading, subprocess, tempfile, wave, re, urllib.parse, sqlite3, shutil
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import numpy as np
 
@@ -43,7 +43,7 @@ WHISPER_BIN = _cfg("whisper_bin", "whisper-cli")
 WHISPER_MODEL = _cfg("whisper_model", os.path.join(ROOT, "models", "ggml-base.bin"))
 MACOS_SR_BIN = _cfg("sr_bin", os.path.join(ROOT, "sr_test"))
 STT_ENGINE = _cfg("stt_engine", "macos")     # "macos" | "whisper"
-STT_LANG = _cfg("stt_language", "en")
+STT_LANG = _cfg("stt_language", "auto")
 TTS_VOICE = _cfg("voice", "en-US-AvaNeural")
 TTS_FALLBACK = _cfg("tts_fallback", "say")
 
@@ -63,21 +63,257 @@ def transcribe_macos(wav_path):
         return None
 
 
+def _silence_gaps(wav_path, noise_db=-35, min_gap=0.15):
+    """Return [(start, end)] of silent spans, via ffmpeg silencedetect.
+
+    Language changes in a spoken sentence nearly always land on a breath, and a
+    breath is a silence. Finding them is what lets us transcribe each clause in
+    its own language, which is the only way to keep both.
+    """
+    ff = shutil.which("ffmpeg") or "/opt/homebrew/bin/ffmpeg"
+    if not os.path.exists(ff):
+        return []
+    try:
+        r = subprocess.run(
+            [ff, "-i", wav_path, "-af",
+             f"silencedetect=noise={noise_db}dB:d={min_gap}", "-f", "null", "-"],
+            capture_output=True, text=True, timeout=30)
+    except Exception:
+        return []
+    spans, start = [], None
+    for line in (r.stderr or "").splitlines():
+        if "silence_start:" in line:
+            try:
+                start = float(line.split("silence_start:")[1].strip().split()[0])
+            except Exception:
+                start = None
+        elif "silence_end:" in line and start is not None:
+            try:
+                end = float(line.split("silence_end:")[1].strip().split()[0])
+                spans.append((start, end))
+            except Exception:
+                pass
+            start = None
+    return spans
+
+
+def _duration(wav_path):
+    ff = shutil.which("ffprobe") or "/opt/homebrew/bin/ffprobe"
+    try:
+        r = subprocess.run([ff, "-v", "error", "-show_entries",
+                            "format=duration", "-of",
+                            "default=nw=1:nk=1", wav_path],
+                           capture_output=True, text=True, timeout=15)
+        return float((r.stdout or "0").strip() or 0)
+    except Exception:
+        return 0.0
+
+
+def _whisper_text(wav_path, lang="auto", timeout=60):
+    """One whisper pass over one file, via the RESIDENT server.
+
+    Spawning whisper-cli per pass cost 3s of model load every time, and the
+    two-clause multilingual path paid that twice - the "10 seconds" complaint.
+    whisper-server keeps ggml-medium loaded in memory and answers in ~0.2s, so
+    the same work is now cheap enough to do per clause.
+
+    Returns None if the server does not answer and the CLI fallback cannot run.
+    """
+    url = _cfg("whisper_server", "http://127.0.0.1:8791/inference")
+    if url:
+        try:
+            import urllib.request as _u
+            import uuid
+            boundary = "----spark" + uuid.uuid4().hex
+            with open(wav_path, "rb") as f:
+                audio = f.read()
+            body = b""
+            for name, value in (("language", lang), ("response_format", "json"),
+                                ("temperature", "0")):
+                body += (f"--{boundary}\r\nContent-Disposition: form-data; "
+                         f"name=\"{name}\"\r\n\r\n{value}\r\n").encode()
+            body += (f"--{boundary}\r\nContent-Disposition: form-data; "
+                     f"name=\"file\"; filename=\"a.wav\"\r\n"
+                     f"Content-Type: audio/wav\r\n\r\n").encode()
+            body += audio + f"\r\n--{boundary}--\r\n".encode()
+            req = _u.Request(url, data=body, headers={
+                "Content-Type": f"multipart/form-data; boundary={boundary}"})
+            with _u.urlopen(req, timeout=timeout) as r:
+                d = json.loads(r.read().decode("utf-8", "replace"))
+            return (d.get("text") or "").strip()
+        except Exception as e:
+            add_event("ERROR", f"whisper server: {type(e).__name__}")
+
+    model = _cfg("whisper_model", os.path.join(ROOT, "models", "ggml-base.bin"))
+    bin_ = _cfg("whisper_bin", "whisper-cli")
+    if not os.path.isabs(bin_):
+        bin_ = shutil.which(bin_) or bin_
+    if not (os.path.exists(model) and os.path.exists(bin_)):
+        return None
+    try:
+        r = subprocess.run([bin_, "-m", model, "-f", wav_path, "-l", lang,
+                            "-nt", "--no-prints"],
+                           capture_output=True, text=True, timeout=timeout)
+        if r.returncode != 0:
+            return None
+        lines = [ln.strip() for ln in (r.stdout or "").splitlines()]
+        return " ".join(ln for ln in lines if ln and not ln.startswith(("[", "(")))
+    except Exception:
+        return None
+
+
+def _cut(wav_path, start, end, outp):
+    ff = shutil.which("ffmpeg") or "/opt/homebrew/bin/ffmpeg"
+    try:
+        r = subprocess.run([ff, "-y", "-ss", f"{start:.2f}", "-to", f"{end:.2f}",
+                            "-i", wav_path, "-ar", "16000", "-ac", "1",
+                            outp, "-loglevel", "error"],
+                           capture_output=True, text=True, timeout=30)
+        return r.returncode == 0 and os.path.exists(outp) and os.path.getsize(outp) > 0
+    except Exception:
+        return False
+
+
+def _to_simplified(text):
+    """Convert Chinese to Simplified.
+
+    Whisper emits Traditional for Chinese by default (its training data skews
+    that way), so every transcript would come back 然後 rather than 然后. Ethan
+    writes and reads Simplified, so normalise here - after recognition, before
+    the text reaches the router.
+    """
+    if not text or not CJK_RE.search(text):
+        return text
+    global _OPENCC
+    try:
+        if _OPENCC is None:
+            import opencc
+            _OPENCC = opencc.OpenCC("t2s")
+        return _OPENCC.convert(text)
+    except Exception:
+        return text
+
+
+_OPENCC = None
+
+
+def transcribe_server(wav_path, timeout=25):
+    """One request, one answer. No ffmpeg, no clause splitting, no threads.
+
+    The resident whisper-server holds the model and does language detection
+    itself, but detection is pure overhead when the target language is known, so
+    the request carries STT_LANG explicitly. Measured on the live server: 8s
+    English clip 0.46s, Chinese clip 0.25s, one call each.
+
+    Returns "" when the server cannot answer, so the caller falls back.
+    """
+    lang = (str(STT_LANG or "en").strip() or "en")
+    txt = _whisper_text(wav_path, lang, timeout=timeout)
+    return (txt or "").strip()
+
+
+def transcribe_multilingual(wav_path):
+    """Transcribe speech that may switch language mid-message.
+
+    UNUSED BY DEFAULT: `stt_engine: "server"` goes straight to
+    transcribe_server() above. Kept for mixed-language audio where one pass
+    mangles the non-dominant half - see the note in transcribe_server().
+
+    Whisper decides ONE language per file: `-l auto` on a sentence that starts
+    in English and ends in Chinese returns only the Chinese half (verified with
+    ggml-medium on real mixed audio). Splitting at the breaths between clauses
+    and running auto-detect on each piece keeps both halves, in order.
+    """
+    total = _duration(wav_path)
+    if total < 0.3:
+        return _whisper_text(wav_path, "auto") or ""
+
+    gaps = [(s, e) for s, e in _silence_gaps(wav_path) if e - s >= 0.15]
+    if not gaps:
+        return _whisper_text(wav_path, "auto") or ""
+
+    # Turn the silences into speaking spans: [0,g0s] [g0e,g1s] ... [gnе,total]
+    spans, cursor = [], 0.0
+    for s, e in sorted(gaps):
+        if s - cursor > 0.15:
+            spans.append((cursor, s))
+        cursor = max(cursor, e)
+    if total - cursor > 0.15:
+        spans.append((cursor, total))
+    if len(spans) <= 1:
+        return _whisper_text(wav_path, "auto") or ""
+
+    pieces = []
+    try:
+        # Transcribe every clause CONCURRENTLY. Serially this cost one medium
+        # pass per clause (~3s each), which is what made a two-language sentence
+        # take ~10s. The passes are independent, so they run in parallel and the
+        # turn waits for the slowest one instead of their sum.
+        jobs = []
+        for i, (a, b) in enumerate(spans):
+            p = tempfile.mktemp(suffix=f"_sp{i}.wav")
+            if not _cut(wav_path, a, b, p):
+                continue
+            pieces.append(p)
+            jobs.append((i, p))
+
+        texts = [None] * len(jobs)
+        threads = []
+        def _work(idx, path, slot):
+            texts[slot] = _whisper_text(path, "auto")
+        for slot, (idx, p) in enumerate(jobs):
+            t = threading.Thread(target=_work, args=(idx, p, slot), daemon=True)
+            t.start()
+            threads.append(t)
+        for t in threads:
+            t.join(timeout=90)
+        return " ".join(t.strip() for t in texts if t and t.strip())
+    finally:
+        for p in pieces:
+            try:
+                if os.path.exists(p):
+                    os.remove(p)
+            except Exception:
+                pass
+
+
 def transcribe_audio(wav_path):
-    """Dispatch to the configured STT engine, with graceful fallback.
-    In macos mode an EMPTY result means 'no speech' and is returned as-is;
-    we only fall back to whisper when the Apple recognizer could not run."""
+    """Transcribe the utterance, handling English and Chinese in one message.
+
+    Order matters:
+      - stt_language "auto" (the default): the silence-split multilingual path,
+        which is the only one that keeps BOTH languages.
+      - a concrete locale ("en", "zh"): Apple first for speed, whisper second.
+    """
+    want_auto = str(STT_LANG or "").lower() in ("auto", "multi", "mixed")
+    # "server": ONE call to the resident whisper-server, which detects the
+    # language itself. This is the fast path - no ffmpeg silence scan, no
+    # per-clause requests. Falls through to the split path only if it is silent.
+    if STT_ENGINE == "server":
+        txt = transcribe_server(wav_path)
+        if txt:
+            return _to_simplified(txt)
+        txt = transcribe_multilingual(wav_path)
+        if txt and txt.strip():
+            return _to_simplified(txt)
+    if want_auto:
+        txt = transcribe_multilingual(wav_path)
+        if txt and txt.strip():
+            return _to_simplified(txt)
     if STT_ENGINE == "whisper":
-        return transcribe(wav_path)
+        return _to_simplified(transcribe(wav_path) or "")
     txt = transcribe_macos(wav_path)
-    if txt is None:                  # Apple Speech unavailable -> try whisper
-        txt = transcribe(wav_path)
-    return txt or ""
+    if txt is None or not txt.strip():
+        multi = transcribe_multilingual(wav_path)
+        if multi and multi.strip():
+            return _to_simplified(multi)
+    return _to_simplified(txt or "")
 AGENT_ID = _cfg("agent_id", "spark")
 REPLY_FILE = _cfg("reply_file", os.path.join(ROOT, "voice_reply.txt"))
 HOOK_URL = _cfg("hook_url", "http://127.0.0.1:18789/hooks/voice/agent")
 GATEWAY_API = _cfg("gateway_url", "http://127.0.0.1:18789")
 VOICE_SESSION = _cfg("session_key", "")
+TTS_VOICE_ZH = _cfg("voice_zh", "zh-CN-XiaoxiaoNeural")
 HOOK_TOKEN_FILE = _cfg("hook_token_file", os.path.join(ROOT, ".hook_token"))
 _last_run_id = None
 
@@ -375,6 +611,123 @@ def _read_last_reply(timeout=40, before_mtime=0.0):
 
 _PHRASE_CACHE = {}
 
+CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+
+
+# Multilingual voice: ONE synthesis handles English and Chinese in the same
+# sentence. The per-run splitting below is only a fallback for voices that are
+# single-language; with this voice set, a mixed reply is one call and there is no
+# seam, no ffmpeg concat, and no chance of a stray English word switching voice.
+TTS_VOICE_ML = _cfg("voice_multilingual", "en-US-AvaMultilingualNeural")
+
+
+def _split_by_lang(text):
+    """Split a reply into (run, is_chinese) pieces.
+
+    A reply can legitimately contain both languages in one sentence ("I'll add
+    that to 你的 homework list"). edge-tts takes ONE voice per call, so a
+    mixed line has to be spoken in runs: each run goes to the voice that can
+    pronounce it. Text without any CJK is one English run, i.e. unchanged
+    behaviour for the common case.
+    """
+    if not text or not CJK_RE.search(text):
+        return [(text, False)]
+
+    runs, buf, buf_cjk = [], "", None
+    for ch in text:
+        is_cjk = bool(CJK_RE.match(ch))
+        # Punctuation and spaces stay with whichever run is open, so a comma
+        # between an English and a Chinese clause does not become its own clip.
+        if buf_cjk is None or is_cjk == buf_cjk or ch.isspace() or not ch.isalnum():
+            buf += ch
+            if buf_cjk is None:
+                buf_cjk = is_cjk
+        else:
+            runs.append((buf, buf_cjk))
+            buf, buf_cjk = ch, is_cjk
+    if buf:
+        runs.append((buf, buf_cjk))
+    # Merge pieces that are only punctuation/space into a neighbour, and drop
+    # empties, so short replies never turn into a chain of silent files.
+    out = []
+    for piece, cjk in runs:
+        if not piece.strip():
+            if out:
+                out[-1] = (out[-1][0] + piece, out[-1][1])
+            continue
+        out.append((piece, cjk))
+    return out or [(text, False)]
+
+
+def _concat_wavs(paths, outp):
+    """Concatenate wavs of possibly different sample rates/formats.
+
+    edge-tts returns 24kHz mp3-derived wavs, but not always identical framing;
+    ffmpeg normalises every piece to one format before joining, which keeps
+    the seam inaudible.
+    """
+    if not paths:
+        return False
+    if len(paths) == 1:
+        try:
+            shutil.copyfile(paths[0], outp)
+            return True
+        except Exception:
+            return False
+    ff = shutil.which("ffmpeg") or "/opt/homebrew/bin/ffmpeg"
+    if not os.path.exists(ff):
+        return False
+    inputs = []
+    for p in paths:
+        inputs += ["-i", p]
+    filt = "".join(f"[{i}:a]" for i in range(len(paths)))
+    filt += f"concat=n={len(paths)}:v=0:a=1[out]"
+    cmd = [ff, "-y", *inputs, "-filter_complex", filt,
+           "-map", "[out]", "-ar", "24000", "-ac", "1", outp]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        return r.returncode == 0 and os.path.exists(outp) and os.path.getsize(outp) > 0
+    except Exception as e:
+        add_event("ERROR", f"tts concat: {e}")
+        return False
+
+
+def _synth_mixed(text, outp):
+    """Synthesize a reply that may contain English and Chinese together.
+
+    With a multilingual voice this is ONE call: the model reads whichever
+    language each word is, so nothing needs splitting. Only when that voice is
+    unset (or unavailable) do we fall back to per-language runs.
+    """
+    if TTS_VOICE_ML:
+        if _synth(text, TTS_VOICE_ML, outp):
+            return True
+        # Voice refused by the service: fall through to the split path rather
+        # than leaving the user in silence.
+        add_event("ERROR", f"tts: multilingual voice failed, splitting")
+
+    runs = _split_by_lang(text)
+    if len(runs) == 1:
+        return _synth(text, TTS_VOICE_ZH if runs[0][1] else TTS_VOICE, outp)
+
+    pieces = []
+    try:
+        for i, (piece, is_cjk) in enumerate(runs):
+            p = tempfile.mktemp(suffix=f"_{i}.wav")
+            voice = TTS_VOICE_ZH if is_cjk else TTS_VOICE
+            if not _synth(piece, voice, p):
+                return False
+            pieces.append(p)
+        return _concat_wavs(pieces, outp)
+    finally:
+        for p in pieces:
+            try:
+                if os.path.exists(p):
+                    os.remove(p)
+            except Exception:
+                pass
+
+
 def _synth(text, voice, outp):
     try:
         import asyncio, edge_tts
@@ -409,6 +762,11 @@ def speak(text):
     voice = TTS_VOICE
     outp = tempfile.mktemp(suffix=".wav")
     try:
+        # Mixed English/Chinese replies are synthesized per language run; a
+        # single-language reply takes exactly the old one-call path.
+        if _synth_mixed(text, outp):
+            _play_file(outp)
+            return
         import asyncio, edge_tts
         async def go():
             await edge_tts.Communicate(text, voice).save(outp)
@@ -637,8 +995,15 @@ def _get_sr():
 
 
 def capture_from(buf, timeout_frames=None, preroll=None):
-    """Capture using a streaming-recognizer approach: a streaming recognizer with endpoint
-    detection decides when the utterance ends. No RMS gate, no fixed timers."""
+    """Capture until the utterance ends.
+
+    Closes on a real endpoint: SILENCE_MS of no NEW WORDS after words were heard.
+    Any other rule is a guess, and guesses drop speech.
+
+    The old rule - "no words after 3s = false wake" - fired at 3.0s even though a
+    normal sentence's first word lands at 3.5-4.5s. It threw away ~6s of perfectly
+    good audio per wake, which is why two of three turns logged `(empty)`.
+    The only remaining bound is MAX_UTTER_S (a hard safety ceiling)."""
     rec = _get_sr()
     frames = []
     if rec is None:
@@ -674,9 +1039,6 @@ def capture_from(buf, timeout_frames=None, preroll=None):
                 break
         if not got:
             time.sleep(0.01)
-        # false wake: no words at all after 3s
-        if (not heard_text) and (time.time() - t0 > 3.0):
-            break
     try:
         stream.input_finished()
         while rec.is_ready(stream):
@@ -784,6 +1146,10 @@ def _device_signature(pa):
 
 
 def mic_loop():
+    # NOTE: this `pa` is rebuilt on every outer-loop iteration below. A PyAudio
+    # object caches the device list from the moment it was constructed, so one
+    # created at startup can never see a device plugged in later - that was the
+    # "have to restart the server" bug.
     pa = pyaudio.PyAudio()
     model = Model(wakeword_models=[WAKE], inference_framework="onnx")
     CH = int(NATIVE*FRAME_MS/1000)
@@ -918,13 +1284,26 @@ def mic_loop():
             # Re-open when the device set changes (plug/unplug) or a switch was
             # requested from the dashboard. Checked on a timer, never mid-turn,
             # so a switch can never clip a reply.
+            #
+            # A PyAudio instance is a SNAPSHOT of the OS device list taken when it
+            # is constructed. Re-using it here meant a device plugged in after
+            # startup was never seen, so only a full restart picked it up. Rebuild
+            # it on every scan: construction is ~50ms and this timer is 3s.
             if time.time() - _last_scan > 3.0:
                 _last_scan = time.time()
+                fresh = None
                 try:
-                    _nsig = _device_signature(pa)
+                    fresh = pyaudio.PyAudio()
+                    _nsig = _device_signature(fresh)
                 except Exception:
                     _nsig = _sig
-                if _nsig != _sig or mic_ctl_generation() != _gen:
+                changed = (_nsig != _sig) or (mic_ctl_generation() != _gen)
+                if fresh is not None:
+                    try:
+                        fresh.terminate()
+                    except Exception:
+                        pass
+                if changed:
                     add_event("INFO", f"mic change detected - reopening device [{idx}] {name}")
                     break
                 _sig = _nsig
@@ -933,6 +1312,18 @@ def mic_loop():
             stream.stop_stream(); stream.close()
         except Exception:
             pass
+        # Drop the cached device list before the next open attempt, so a device
+        # that appeared or vanished while we were streaming is picked up without
+        # a restart.
+        try:
+            old_pa = pa
+            pa = pyaudio.PyAudio()
+            try:
+                old_pa.terminate()
+            except Exception:
+                pass
+        except Exception:
+            add_event("WARN", "audio re-init failed - device list may be stale")
 
 
 PAGE = """<!doctype html><html><head><meta charset=utf-8>
@@ -1339,8 +1730,17 @@ class H(BaseHTTPRequestHandler):
 
 def init_extensions():
     """Load extensions and start the watcher router. Guarded: any failure just
-    leaves EXT_MGR/BRIDGE as None and the pipeline behaves as before."""
+    leaves EXT_MGR/BRIDGE as None and the pipeline behaves as before.
+
+    `extensions_enabled: false` in spark_config.json turns the whole local-skill
+    layer off: no tools load, no watcher runs, and every request goes to OpenClaw
+    with the transcript untouched. That is the pre-extensions pipeline exactly.
+    """
     global EXT_MGR, BRIDGE, EXT_REG
+    if not _cfg("extensions_enabled", True):
+        EXT_MGR = None; BRIDGE = None; EXT_REG = None
+        add_event("INFO", "skills DISABLED - every request goes to OpenClaw")
+        return
     try:
         from sparkext import Manager, Registry, Watcher, Bridge
         EXT_MGR = Manager(
@@ -1357,9 +1757,13 @@ def init_extensions():
             _backups = [m.strip() for m in _backups.split(",") if m.strip()]
         watcher = Watcher(model=_cfg("watcher_model", "qwen2.5:7b"),
                           timeout=float(_cfg("watcher_timeout", 60.0)),
-                          backups=_backups)
+                          backups=_backups,
+                          num_ctx=int(_cfg("watcher_num_ctx", 8192)),
+                          keep_alive=_cfg("watcher_keep_alive", "12h"))
         if watcher.available():
-            # warm the local model so the first real turn is not slow
+            # Warm the local model so the first real turn is not slow. This loads
+            # the weights AND materializes the context at the configured size, so
+            # the first real call does not pay for either.
             threading.Thread(target=lambda: watcher.route("warm up", reg.catalog()),
                              daemon=True).start()
         BRIDGE = Bridge(EXT_MGR, reg, watcher,

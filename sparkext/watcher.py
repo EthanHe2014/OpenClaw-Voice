@@ -5,19 +5,138 @@ emits a ROUTE (see WATCHER.md). It never runs a skill itself (the deterministic
 runner does), but it MAY finish the turn: when the route fully covers what the
 user asked, it writes its own spoken `reply` and OpenClaw is skipped entirely.
 
-Brain: a local model via Ollama, called with a JSON-schema constraint so the
-output physically cannot be malformed. On ANY problem (model down, timeout,
-bad JSON, low confidence, no reply) it returns a plain PASSTHROUGH route — the
-system then behaves exactly like before. This is the invariant that makes it safe.
+Brain: a local model via Ollama using NATIVE TOOL CALLING. The skills are sent as
+function definitions and the model answers with `tool_calls`, which is both more
+accurate and much cheaper per turn than making it hand-write a JSON document
+(measured on this Mac, 20-utterance corpus: 20/20 routed at 1.84s median, versus
+3.31s for the JSON-schema prompt — the JSON route burns ~40 tokens on braces and
+field names the tool-call format does not need, and generation is the whole cost).
+
+Escalation is signalled by a sentinel tool `needs_agent`: the model calls it when
+any part of the message needs something the skills cannot do. It is a routing
+flag, never an executable skill.
+
+Backward compatibility: if a model returns no `tool_calls`, any JSON body it did
+return is parsed against the legacy ROUTE_SCHEMA, so a model without tool support
+behaves exactly as before.
+
+On ANY problem (model down, timeout, unparseable output, low confidence, no
+reply) it returns a plain PASSTHROUGH route — the system then behaves exactly
+like before. This is the invariant that makes it safe.
 """
 import json
+import re
 import time
 import uuid
 import urllib.request
 from collections import deque
 
 
-# --- the JSON schema the model must emit (structured outputs) ----------------
+# --- the legacy JSON schema (kept as a fallback parser) ----------------------
+# The sentinel the model calls to say "part of this is beyond the skills".
+NEEDS_AGENT = "needs_agent"
+
+
+# Option enums the registry enforces, so the model cannot hand a skill a value
+# the runner will reject.
+_ARG_TYPES = {"number": "number", "enum": "string", "bool": "boolean",
+              "boolean": "boolean", "duration": "string", "date": "string",
+              "string": "string"}
+
+
+def _norm(text):
+    """Lowercase, drop punctuation except apostrophes, collapse spaces."""
+    return re.sub(r"[^a-z0-9' ]", "", (text or "").lower()).strip()
+
+
+def _mentions(text, target):
+    """Is `target` grounded in `text`? Compares normalized forms + tokens.
+
+    Used to reject an argument the router copied from an earlier turn instead of
+    from the current utterance.
+    """
+    # CJK titles have no spaces and `_norm` strips them, so check these first.
+    cjk = [ch for ch in (target or "") if "\u4e00" <= ch <= "\u9fff"]
+    if cjk and all(ch in text for ch in cjk):
+        return True
+
+    a, b = _norm(text), _norm(target)
+    if not b:
+        return False
+    if b in a:
+        return True
+    # Allow a partial: "soft sleeping music" from "some soft sleeping music".
+    words = [w for w in b.split() if len(w) >= 3]
+    if words and all(w in a for w in words):
+        return True
+    return False
+
+
+def _to_tool_specs(skills):
+    """Render the registry catalog as Ollama/OpenAI function definitions.
+
+    Kept minimal on purpose: the whole point of this format is that the model
+    emits only names and values, so the per-turn grammar cost collapses.
+    """
+    specs = []
+    for s in skills:
+        props, required = {}, []
+        for name, spec in (s.get("args") or {}).items():
+            t = (spec.get("type") or "string").lower()
+            p = {"type": _ARG_TYPES.get(t, "string")}
+            if t == "enum" and spec.get("values"):
+                p["enum"] = list(spec["values"])
+            # An arg-level note is the cheapest place to teach the mapping the
+            # model must make ("my liked songs" -> liked). Only sent when the
+            # skill declares one, so tools that need no help pay nothing.
+            if spec.get("description"):
+                p["description"] = spec["description"]
+            props[name] = p
+            if spec.get("required"):
+                required.append(name)
+        specs.append({"type": "function", "function": {
+            "name": s["name"],
+            "description": s.get("description") or s["name"],
+            "parameters": {"type": "object", "properties": props,
+                           "required": required},
+        }})
+    specs.append({"type": "function", "function": {
+        "name": NEEDS_AGENT,
+        "description": ("Takes NO arguments. Call this when ANY part of the "
+                        "user's message needs something the skills cannot do: "
+                        "general knowledge, opinions, advice, reasoning, jokes, "
+                        "chit-chat or conversation."),
+        "parameters": {"type": "object", "properties": {}, "required": []},
+    }})
+    return specs
+
+
+_TOOL_SYSTEM = (
+    "You are the ROUTER for a voice assistant named Spark, speaking to Ethan.\n"
+    "Call the skills his CURRENT message needs, with machine-normalized "
+    "arguments - convert natural language into exactly the value the skill "
+    "expects.\n\n"
+    "- One skill per distinct job; a message may need several, or none.\n"
+    "- NEVER invent a value. No place named? Call weather with no city. "
+    "Something required missing? Omit it rather than guess.\n"
+    "- calculator `expr`: digits and + - * / ( ) ** only ('times'->*, "
+    "'plus'->+, 'minus'->-, 'divided by'->/, 'squared'->**2, 'to the Nth "
+    "power'->**N).\n"
+    "- Call `needs_agent` (no arguments) whenever ANY part of the message "
+    "needs general knowledge, opinions, advice, reasoning, jokes or chit-chat. "
+    "Never answer those yourself and never put them in an argument.\n"
+    "- Pure chit-chat: call only `needs_agent`. Nothing needed at all: call "
+    "no functions.\n"
+    "- Earlier user turns are context: use them ONLY to resolve pronouns "
+    "('turn it down' -> music volume). Route only what the CURRENT turn asks.\n"
+    "- A fresh music request carries its OWN target. If he says 'play some "
+    "music' after asking for a specific kind, do NOT copy the earlier target "
+    "forward - omit it and let the tool pick. Only repeat a target when he "
+    "refers back to it ('play that again', 'more of this').\n"
+)
+
+
+# The JSON schema the legacy (non-tool-calling) path still emits.
 ROUTE_SCHEMA = {
     "type": "object",
     "properties": {
@@ -49,21 +168,21 @@ ROUTE_SCHEMA = {
 
 # The composer gets NO example replies: any example becomes a template the model
 # parrots back. It is grounded in the real tool output and free to phrase it.
+# Kept short deliberately: this runs on EVERY locally-answered turn, so each
+# sentence of these instructions is a per-turn cost.
 COMPOSE_SYSTEM = (
     "You are Spark, a warm, quick-witted voice assistant talking out loud to "
-    "Ethan. You already ran his request; you are given the ACTUAL result.\n\n"
+    "Ethan. You already ran his request; the ACTUAL result is below.\n\n"
     "Write the single thing you will SAY to him, right now, as speech.\n\n"
     "Rules:\n"
-    "- Speak naturally, the way a friend actually talks. Vary your wording; never "
-    "sound like a template or a form letter.\n"
+    "- Speak naturally, the way a friend talks. Vary your wording; never sound "
+    "like a template or a form letter.\n"
     "- Be brief: one or two sentences. This is out loud, not an essay.\n"
-    "- Ground every fact in the result given to you. Never invent a number, time, "
-    "place or outcome. If the result is thin, say less rather than guess.\n"
-    "- Plain spoken English. No markdown, no emoji, no lists, no field names, no "
-    "JSON, no skill names, no 'according to the tool'.\n"
+    "- Ground every fact in the result given to you. Never invent a number, "
+    "time, place or outcome. If the result is thin, say less rather than guess.\n"
+    "- Plain spoken English. No markdown, no emoji, no lists, no field names, "
+    "no JSON, no skill names, no 'according to the tool'.\n"
     "- Do not mention that a tool or skill ran. Just tell him the thing.\n"
-    "- If the result is a question you must ask him (missing information), ask it "
-    "conversationally, in your own words.\n"
     "- Reply with the spoken words ONLY. No quotes, no preamble."
 )
 
@@ -77,6 +196,35 @@ ASK_SYSTEM = (
     "- Do not say 'parameter', 'argument', 'required field' or any system word.\n"
     "- Plain spoken English, no markdown, no emoji, no quotes.\n"
     "- Reply with the spoken words ONLY."
+)
+
+
+# --- reply classification (replaces keyword matching) -----------------------
+# A pending confirmation must be resolved from what the user MEANT, not from a
+# word list. "Stop the music" must not count as declining, and "yeah go on then"
+# must count as accepting. A 15-token classification costs ~1.2s and is only paid
+# on the rare turn that follows a gated action.
+INTENT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "verdict": {"type": "string",
+                    "enum": ["yes", "no", "unrelated"]},
+        "confidence": {"type": "number"},
+    },
+    "required": ["verdict", "confidence"],
+}
+
+INTENT_SYSTEM = (
+    "You are reading Ethan's reply to a question Spark asked before doing "
+    "something on his Mac.\n\n"
+    "Classify what he MEANT:\n"
+    "- 'yes' - he agrees / wants it done / gives a go-ahead, however he phrases "
+    "it ('sure', 'go for it', 'yeah do that', 'mhm', 'why not').\n"
+    "- 'no' - he declines or cancels it ('no', 'nah', 'forget it', 'not now').\n"
+    "- 'unrelated' - he is asking for something ELSE instead, or did not answer "
+    "the question at all. A new command is UNRELATED, even if it contains words "
+    "like 'stop' or 'no' ('stop the music', 'no, what's the weather').\n\n"
+    "Judge the intent, not the keywords."
 )
 
 
@@ -144,10 +292,14 @@ _RULES = (
         "\u00f7 -> /. Example: '100\u00d73 to the third power' -> expr '100*3**3'.\n"
         "- For music 'volume': put a number 0-100 in `level` (louder->80, "
         "quieter->40, full/max->100, mute->0). Never pass words as the number.\n"
-        "- For music 'play': `target` may ONLY be filled from what the user "
-        "actually named ('my liked songs' -> 'liked', a song or playlist they "
-        "said). If they just said 'play some music' with no choice, set "
-        "`missing`: [\"target\"] and do NOT invent one - never assume liked songs.\n"
+        "- For music 'play': `target` is free text - copy what the user asked "
+        "for in their own words, including a mood or activity ('soft sleeping "
+        "music', 'chill lofi', 'relaxing piano', 'something for studying'). The "
+        "tool searches NetEase for it, so DO NOT try to invent a song title or "
+        "'translate' the mood into something else. Only use the special value "
+        "'liked' when they actually said liked/favourite songs. If they just "
+        "said 'play some music' with no choice at all, omit `target` - the tool "
+        "defaults to liked songs.\n"
         "- For weather: put a plain place name in `city` (e.g. 'Beijing', "
         "'Shanghai', 'San Francisco'); never pass a full sentence.\n"
         "- For times: pass the literal phrase like 'in 20 minutes' / '3pm'; do "
@@ -173,10 +325,13 @@ _RULES = (
         "  user: \"what's 47 times 89\" -> {\"intent\":\"skill\",\"confidence\":1,"
         "\"actions\":[{\"skill\":\"calculator\",\"args\":{\"expr\":\"47*89\"},"
         "\"on_error\":\"skip\"}],\"chat\":false,\"answer\":true}\n"
-        "  user: \"play some music\" (target missing) -> {\"intent\":\"clarify\","
-        "\"confidence\":1,\"actions\":[{\"skill\":\"music\","
-        "\"args\":{\"command\":\"play\"},\"missing\":[\"target\"]}],"
-        "\"chat\":false,\"answer\":true}\n"
+        "  user: \"play some music\" -> {\"intent\":\"skill\",\"confidence\":1,"
+        "\"actions\":[{\"skill\":\"music\",\"args\":{\"command\":\"play\"},"
+        "\"on_error\":\"skip\"}],\"chat\":false,\"answer\":true}\n"
+        "  user: \"I want to listen to some soft sleeping music\" -> "
+        "{\"intent\":\"skill\",\"confidence\":1,\"actions\":[{\"skill\":\"music\","
+        "\"args\":{\"command\":\"play\",\"target\":\"soft sleeping music\"},"
+        "\"on_error\":\"skip\"}],\"chat\":false,\"answer\":true}\n"
         "  user: \"what's 100\u00d73 to the third power\" -> {\"intent\":\"skill\","
         "\"confidence\":1,\"actions\":[{\"skill\":\"calculator\","
         "\"args\":{\"expr\":\"100*3**3\"},\"on_error\":\"skip\"}],"
@@ -204,13 +359,23 @@ _RULES = (
 class Watcher:
     def __init__(self, model="qwen2.5:7b", url="http://127.0.0.1:11434",
                  min_confidence=0.6, timeout=8.0, history=6, verbose=False,
-                 backups=None):
+                 backups=None, num_ctx=8192, keep_alive="12h"):
         self.model = model
         self.url = url.rstrip("/")
         self.min_confidence = min_confidence
         self.timeout = timeout
         self.history = history
         self.verbose = verbose
+        # Context window. Ollama defaults to 4096 (and many builds to 2048), which
+        # silently truncates the skill catalog plus history. 8192 covers the real
+        # prompt with room to spare and costs no measurable time on prefills this
+        # small — prompt processing is ~0.08s for 1.2k tokens on this Mac; the
+        # turn cost is entirely generation.
+        self.num_ctx = int(num_ctx)
+        # Keep the model resident. Ollama unloads after ~5 min idle, and a cold
+        # load costs ~10s extra (measured) versus ~2s warm. This is what made
+        # every turn look like it "went to OpenClaw".
+        self.keep_alive = keep_alive
         # Backup local models to try, in order, if the primary errors. All share
         # the same Ollama server; an uninstalled name just fails and is skipped.
         self.backups = [m for m in (backups or []) if m and m != model]
@@ -255,36 +420,65 @@ class Watcher:
         )
         return head + _RULES
 
-    def _ask(self, model, msgs):
-        """One constrained chat call. Returns the parsed route dict, or raises.
-
-        Keeping this tiny and isolated makes the fallback loop trivial and means
-        a model swap can never touch the surrounding logic.
-        """
-        body = {
-            "model": model,
-            "messages": msgs,
-            "stream": False,
-            "format": ROUTE_SCHEMA,
-            "options": {"temperature": 0},
-            # Keep the model resident. Ollama unloads after ~5 min idle, and a cold
-            # load plus a fresh ~2k-token prefix costs ~20s (measured) versus ~3s
-            # warm. This is what made every turn appear to "go to OpenClaw".
-            "keep_alive": "12h",
-        }
+    def _post(self, body):
+        """One POST to /api/chat. Isolated so the fallback loops stay trivial."""
         req = urllib.request.Request(
             self.url + "/api/chat", data=json.dumps(body).encode(),
             headers={"Content-Type": "application/json"}, method="POST")
         with urllib.request.urlopen(req, timeout=self.timeout) as r:
-            resp = json.loads(r.read().decode())
-        content = (resp.get("message") or {}).get("content") or ""
-        return json.loads(content)
+            return json.loads(r.read().decode())
+
+    def _ask(self, model, msgs, tools=None):
+        """One router call. Returns (names, args_list, legacy_dict_or_None).
+
+        Primary shape is native tool calling: the model replies with `tool_calls`.
+        If it replies with no calls but the content happens to be a JSON route
+        document, that is returned as `legacy` so a model without tool support
+        still routes exactly as it used to.
+        """
+        body = {"model": model, "messages": msgs, "stream": False,
+                "options": {"temperature": 0, "num_ctx": self.num_ctx},
+                "keep_alive": self.keep_alive}
+        if tools:
+            body["tools"] = tools
+        resp = self._post(body)
+        msg = resp.get("message") or {}
+        calls = msg.get("tool_calls") or []
+        names, args = [], []
+        for c in calls:
+            fn = c.get("function") or {}
+            name = fn.get("name")
+            if not name:
+                continue
+            a = fn.get("arguments")
+            if isinstance(a, str):
+                try:
+                    a = json.loads(a) if a.strip() else {}
+                except ValueError:
+                    a = {}
+            names.append(name)
+            args.append(a if isinstance(a, dict) else {})
+        if names:
+            return names, args, None
+        # No tool calls: try the legacy JSON body (also the path for tool-less
+        # models, and what the tests pin).
+        content = (msg.get("content") or "").strip()
+        legacy = None
+        if content.startswith("{"):
+            try:
+                legacy = json.loads(content)
+            except ValueError:
+                legacy = None
+        return [], [], legacy
 
     def route(self, transcript, skills, history=None):
         """Return a ROUTE dict. Always returns something usable.
 
         Tries the primary model, then each backup, and only degrades to a plain
         passthrough if every model errors (the safe invariant; see WATCHER.md).
+
+        ONE model call decides everything: which skills run, with which args, and
+        whether the turn escalates. Nothing is spoken here.
         """
         transcript = (transcript or "").strip()
         if not transcript:
@@ -294,8 +488,7 @@ class Watcher:
         if not self.available():
             return _passthrough(transcript, "model offline")
 
-        msgs = [{"role": "system", "content": self._system_prompt(
-            skills, time.strftime("%Y-%m-%d %H:%M"), time.strftime("%Z"))}]
+        msgs = [{"role": "system", "content": _TOOL_SYSTEM}]
         for turn in (history or [])[-self.history:]:
             # Label prior turns explicitly. Unlabelled user messages make a small
             # model treat them as part of the current request and re-run their
@@ -307,20 +500,22 @@ class Watcher:
                          "[noted as past context only]"})
         msgs.append({"role": "user", "content": transcript})
 
-        data = None
-        tried = []
-        last_err = None
+        tools = _to_tool_specs(skills)
+        names = None
+        args = []
+        legacy = None
+        tried, last_err = [], None
         for model in self._models():
             tried.append(model)
             try:
-                data = self._ask(model, msgs)
+                names, args, legacy = self._ask(model, msgs, tools)
                 break
             except Exception as e:
                 last_err = e
                 if self.verbose:
                     print(f"[watcher] model {model} failed: {type(e).__name__}")
                 continue
-        if data is None:
+        if names is None:
             why = ("router error all models" if len(tried) > 1 else
                    "router error")
             # Name the real cause. A bare "passthrough" hides a timeout behind
@@ -331,7 +526,93 @@ class Watcher:
             r["notes"] = note
             return r
 
-        # Validate + assemble the envelope.
+        if names:
+            route = self._route_from_calls(transcript, skills, names, args)
+            route["actions"] = self._sanitize(transcript, route.get("actions") or [])
+            return route
+        # No tool calls. Either the model spoke prose with nothing to do (a plain
+        # chat turn) or it emitted a legacy JSON route. Both are safe.
+        if legacy:
+            route = self._route_from_legacy(transcript, skills, legacy)
+            route["actions"] = self._sanitize(transcript, route.get("actions") or [])
+            return route
+        return self._route_from_calls(transcript, skills, [], [])
+
+    def _envelope(self, transcript, intent, conf, actions, chat, answer,
+                  clarify=None, notes=""):
+        return {
+            "v": 1, "id": "r-" + uuid.uuid4().hex[:6],
+            "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+            "tz": time.strftime("%Z"), "transcript": transcript,
+            "intent": intent, "confidence": round(conf, 3),
+            "actions": actions, "chat": chat,
+            "clarify": clarify, "answer": answer, "notes": notes,
+        }
+
+    def _action(self, skill, args):
+        return {"skill": skill, "args": args or {}, "missing": [],
+                "depends_on": None, "confirm": False,
+                "on_error": "skip", "timeout_ms": 3000}
+
+    def _sanitize(self, transcript, actions):
+        """Drop values the model lifted from earlier turns, not this one.
+
+        Small models leak context: after "play soft sleeping music", a plain
+        "play some music" came back with `target: "soft sleeping music"` copied
+        from history, so the user kept hearing the previous choice and the reply
+        claimed that is what they meant. Prompt wording could not stop it, so the
+        rule is enforced here: a music target must be traceable to THIS
+        transcript, unless the user referred back to the earlier choice.
+        """
+        text = (transcript or "").lower()
+        backref = any(w in text for w in (
+            "again", "that", "this", "same", "it", "more", "continue",
+            "keep", "another", "again", "previous", "last"))
+        if backref:
+            return actions
+        for a in actions:
+            if a.get("skill") != "music":
+                continue
+            args = a.get("args") or {}
+            if (args.get("command") or "").lower() != "play":
+                continue
+            target = (args.get("target") or "").strip()
+            if not target or target.lower() == "liked":
+                continue
+            if _mentions(text, target):
+                continue
+            args.pop("target", None)
+        return actions
+
+    def _route_from_calls(self, transcript, skills, names, args):
+        """Assemble a ROUTE from the model's tool calls.
+
+        A call to the sentinel means "escalate"; any real skills still run so the
+        agent receives their output. With no calls at all there is nothing to run
+        and nothing the local model can answer, so the agent takes the turn.
+        """
+        known = {s["name"] for s in skills}
+        actions, escalate = [], False
+        for name, a in zip(names, args):
+            if name == NEEDS_AGENT:
+                escalate = True
+                continue
+            if name not in known:
+                continue            # never run something we do not own
+            actions.append(self._action(name, a))
+
+        if not actions:
+            return self._envelope(transcript, "chat", 1.0, [], True, False,
+                                  notes="needs_agent" if escalate else "nothing to run")
+        # The turn ends locally only when every part of it is covered by skills.
+        answer = not escalate
+        return self._envelope(
+            transcript, "skill", 1.0, actions,
+            chat=escalate, answer=answer,
+            notes="" if answer else "escalating (part needs the agent)")
+
+    def _route_from_legacy(self, transcript, skills, data):
+        """The original JSON-document path, unchanged in behaviour."""
         conf = float(data.get("confidence", 0) or 0)
         if data.get("intent") in ("skill", "mixed") and conf < self.min_confidence:
             return _passthrough(transcript, f"low confidence {conf:.2f}")
@@ -361,16 +642,9 @@ class Watcher:
         if answer:
             chat = False          # answer and chat are two sides of one switch
 
-        return {
-            "v": 1, "id": "r-" + uuid.uuid4().hex[:6],
-            "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-            "tz": time.strftime("%Z"), "transcript": transcript,
-            "intent": intent, "confidence": round(conf, 3),
-            "actions": actions, "chat": chat,
-            "clarify": data.get("clarify"),
-            "answer": answer,
-            "notes": data.get("notes", ""),
-        }
+        return self._envelope(transcript, intent, conf, actions, chat, answer,
+                              clarify=data.get("clarify"),
+                              notes=data.get("notes", ""))
 
     # --- speaking: phrase the REAL outcome, never a template -----------------
     def _plain(self, text):
@@ -440,13 +714,41 @@ class Watcher:
                     print(f"[watcher] ask {model} failed: {type(e).__name__}")
         return None
 
-    def _chat_text(self, model, msgs):
-        """Free-form (unconstrained) chat call returning the raw text."""
+    def _chat_text(self, model, msgs, max_tokens=64, fmt=None):
+        """Free-form (unconstrained) chat call returning the raw text.
+
+        `num_predict` is a hard cap on generated tokens. Speech here is one or two
+        sentences, and on this Mac a token costs ~80ms, so an uncapped call could
+        run on for tens of seconds. The cap bounds the worst case at ~5s.
+        """
         body = {"model": model, "messages": msgs, "stream": False,
-                "options": {"temperature": 0.7}, "keep_alive": "12h"}
-        req = urllib.request.Request(
-            self.url + "/api/chat", data=json.dumps(body).encode(),
-            headers={"Content-Type": "application/json"}, method="POST")
-        with urllib.request.urlopen(req, timeout=self.timeout) as r:
-            resp = json.loads(r.read().decode())
+                "options": {"temperature": 0.7, "num_ctx": self.num_ctx,
+                            "num_predict": max_tokens},
+                "keep_alive": self.keep_alive}
+        if fmt:
+            body["format"] = fmt
+        resp = self._post(body)
         return (resp.get("message") or {}).get("content") or ""
+
+    def classify_reply(self, text, pending_desc=""):
+        """Decide whether `text` accepts, declines, or ignores a pending action.
+
+        Returns 'yes' / 'no' / 'unrelated', or None if the model cannot be
+        consulted. The caller treats None as 'let the normal pipeline handle it',
+        which never runs a gated action by accident.
+        """
+        user = ("Spark asked whether to run: " + (pending_desc or "an action")
+                + "\n\nEthan replied: " + (text or ""))
+        msgs = [{"role": "system", "content": INTENT_SYSTEM},
+                {"role": "user", "content": user}]
+        for model in self._models():
+            try:
+                raw = self._chat_text(model, msgs, max_tokens=24,
+                                      fmt=INTENT_SCHEMA)
+                data = json.loads(raw or "{}")
+                verdict = data.get("verdict")
+                return verdict if verdict in ("yes", "no", "unrelated") else None
+            except Exception as e:
+                if self.verbose:
+                    print(f"[watcher] classify {model} failed: {type(e).__name__}")
+        return None

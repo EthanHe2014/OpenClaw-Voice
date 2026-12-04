@@ -1,8 +1,8 @@
 {
   "id": "music",
   "name": "Music",
-  "version": "0.2.0",
-  "description": "Play/stop NetEase music and set its volume (detached via launchd). Returns result data; the agent speaks.",
+  "version": "0.3.0",
+  "description": "Play anything on NetEase by name or mood, stop, check what is playing, set volume (detached via launchd). Returns result data; the agent speaks.",
   "author": "Ethan",
   "entry": "extension.py",
   "enabled": true,

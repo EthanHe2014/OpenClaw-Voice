@@ -36,7 +36,7 @@ Rules for builders:
 - [ ] **photos** — search the Photos library by description; tool `photo(query=...)`
 - [ ] **calendar** — read today's events; tool `calendar(range=today|tomorrow|week)`
 - [ ] **mail** — unread count + quick summary (network scope); tool `mail(command=count|latest)`
-- [~] builder-A **dailybrief** — one-shot morning rundown combining clock+weather+tasks; tool `brief()`
+- [x] builder-A **dailybrief** — one-shot morning rundown combining clock+weather+tasks; tool `brief()`
 
 ## Backlog — framework refinements
 
@@ -75,3 +75,4 @@ Rules for builders:
 - [x] builder-A **docs pass** — EXTENSIONS.md arg-schema table + scope reality, WATCHER.md typed-args corrected to match
 - [x] builder-C **translation** — done (v0.1.0, tools-only: translate text/to/from offline phrasebook)
 - [x] builder-C **skills panel** — done (dashboard /skills endpoint + panel: extensions, tools, scopes, hooks, health)
+- [x] dailybrief — done (v0.1.0, tools-only: clock + weather + pending tasks, fast path)

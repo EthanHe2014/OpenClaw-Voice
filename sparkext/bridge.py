@@ -23,39 +23,18 @@ import time
 from .watcher import TurnBuffer
 
 
-# Short affirmative / negative replies that resolve a pending confirmation.
-# Deterministic on purpose: the runner gates on the words, not on the model.
-_AFFIRM = {"yes", "yeah", "yep", "yup", "sure", "ok", "okay", "k",
-           "do it", "go ahead", "go for it", "confirm", "confirmed",
-           "please do", "yes please", "affirmative", "y", "sure thing"}
-_NEGATE = {"no", "nope", "nah", "cancel", "stop", "dont", "do not",
-           "negative", "never mind", "nevermind", "no thanks", "abort", "n"}
-_AFFIRM_HEAD = {"yes", "yeah", "yep", "yup", "sure", "ok", "okay", "y",
-                "confirm", "affirmative"}
-_NEGATE_HEAD = {"no", "nope", "nah", "cancel", "stop", "dont", "abort", "n"}
+# Confirm gate vocabulary lives in the MODEL now, not in this file.
+#
+# This module used to classify a reply to a pending confirmation with word lists
+# (_AFFIRM / _NEGATE / _COMMAND_HEADS). That is keyword detection, and it was
+# wrong in both directions: "stop the music" scored as a decline, and "yeah go
+# on then" was not recognised at all. The watcher decides instead, by reading the
+# reply's meaning (`Watcher.classify_reply`), so nothing here needs a word list.
 
 
 def _norm(text):
     """Lowercase, drop punctuation except apostrophes, collapse spaces."""
     return re.sub(r"[^a-z0-9' ]", "", (text or "").lower()).strip()
-
-
-def _confirmation_verdict(text):
-    """Classify a short reply as 'yes' / 'no' / None (the user moved on)."""
-    t = _norm(text)
-    if not t:
-        return None
-    if t in _AFFIRM:
-        return "yes"
-    if t in _NEGATE:
-        return "no"
-    words = t.split()
-    if len(words) <= 3:
-        if words[0] in _AFFIRM_HEAD:
-            return "yes"
-        if words[0] in _NEGATE_HEAD:
-            return "no"
-    return None
 
 
 class Bridge:
@@ -104,6 +83,19 @@ class Bridge:
         except Exception:
             pass
 
+    def _pending_desc(self):
+        """Describe the blocked action in plain words, for the classifier."""
+        if not self._pending:
+            return ""
+        src = self._pending.get("route") or {}
+        names = [src.get("actions", [])[i].get("skill")
+                 for i in self._pending.get("indices", [])
+                 if i < len(src.get("actions", []))]
+        said = src.get("transcript") or ""
+        parts = [f"{n}" for n in names if n]
+        desc = " and ".join(parts) if parts else "an action"
+        return f"{desc}" + (f" (requested as: {said!r})" if said else "")
+
     def _collect_pending(self, route):
         """Remember which actions were blocked by the confirm gate."""
         idxs = [i for i, a in enumerate(route.get("actions", []))
@@ -138,7 +130,16 @@ class Bridge:
         ctx_history = history if history is not None else self.turns.recent()
         # --- resolve a pending confirmation first ---
         if self._pending:
-            verdict = _confirmation_verdict(text)
+            # Ask the MODEL what he meant. No word lists: a reply is a go-ahead
+            # or a decline or a new request, and only reading it can tell.
+            verdict = None
+            classify = getattr(self.watcher, "classify_reply", None)
+            if callable(classify):
+                desc = self._pending_desc()
+                try:
+                    verdict = classify(text, desc)
+                except Exception:
+                    verdict = None
             if verdict == "yes":
                 pending = self._pending
                 self._pending = None
@@ -155,7 +156,8 @@ class Bridge:
                 note = ("\n\n[WATCHER] the user DECLINED a pending action. Do not "
                         "run it. Acknowledge briefly that you will not do it.")
                 return text + note, result, {"intent": "chat", "transcript": text}
-            # anything else: the user moved on; drop the pending route
+            # 'unrelated' (or the model could not be reached): the user moved on,
+            # so drop the pending route and let this turn route normally.
             self._pending = None
         route = self.watcher.route(text, self.registry.catalog(),
                                    history=ctx_history)
@@ -198,6 +200,10 @@ class Bridge:
         # the truth) or the route chose to escalate.
         hard = [f for f in (result.get("failures") or [])
                 if f.get("error") != "missing_args"]
+        # Every locally-answered turn is phrased by the model from the REAL
+        # output. Tools no longer ship pre-written sentences: a fixed string like
+        # "That's 4183." is a canned reply, and it makes Spark sound identical
+        # every time. The composer sees actual data, so it still cannot invent.
         if route.get("answer") and not hard and not result.get("needs_confirmation"):
             if not result.get("handled"):
                 # a skill refused for missing args: ask instead of running

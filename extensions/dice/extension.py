@@ -55,8 +55,9 @@ def setup(ctx):
             if len(opts) < 2:
                 return {"ok": False,
                         "error": "pick needs at least two comma-separated options"}
+            choice = _random.choice(opts)
             return {"ok": True, "data": {
-                "action": "pick", "choice": _random.choice(opts),
+                "action": "pick", "choice": choice,
                 "from": opts}}
 
         return {"ok": False, "error": f"unknown random kind: {kind!r}"}

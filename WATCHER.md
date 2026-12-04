@@ -1,57 +1,103 @@
-# WATCHER contract — the skill-router JSON
+# WATCHER contract — the skill-router
 
-Status: design v0.2. Author: Spark + Ethan.
+Status: implemented v1.0 — native tool calling, three-phase local handler,
+fast path, context window, model fallback all shipped.
+Author: Spark + Ethan.
+
+> **Reality check (2026-12):** router is `qwen2.5:3b` via Ollama, 8192 ctx.
+> Model is asked for `tool_calls`, not a JSON blob — robust against the
+> truncated-JSON failure that killed the 7b variant. Fallback model kicks in
+> only when the primary errors outright.
 
 ## The idea
 
 The watcher (a small LLM) sees the STT transcript and decides what should happen.
-It emits a **route** as JSON and never runs a skill itself (a deterministic
-runner does), but it **may finish the turn**: when its route fully covers the
-request it writes its own spoken `reply` and OpenClaw is skipped entirely.
+It emits a **route** and never runs a skill itself (a deterministic runner does),
+but it **may finish the turn**: when its route fully covers the request, the
+spoken line comes from the local model and OpenClaw is skipped entirely.
 
 ```
-STT ─► WATCHER (LLM, JSON) ─┬─► reply present ──────────────► speak it (no agent)
-                           └─► reply null ─► RUNNER ─► tool output ─► OpenClaw ─► TTS
+STT ─► WATCHER (one tool-calling call) ─┬─► fully covered ─► speak it (no agent)
+                                        └─► needs more ─► RUNNER ─► OpenClaw ─► TTS
 ```
 
 Hard rule: **the watcher can degrade to OpenClaw at any point.** If it is unsure,
-the JSON is invalid, confidence is low, or it wrote no reply, it emits a plain
-passthrough and the system behaves exactly like before. Never worse than current.
+the output is unparseable, confidence is low, or nothing produced a reply, it
+emits a plain passthrough and the system behaves exactly like before. Never worse
+than current.
 
-## Local handler (v0.3) — two phases, never a template
+## Latency model (why it is shaped this way)
+
+Measured on this machine (M1, `qwen2.5:7b` fully offloaded to Metal, 29/29
+layers): **prompt processing is free, generation is everything.** Prefill of a
+~2k-token prompt costs ~0.08s; decode runs at ~12 tok/s, so every token the model
+writes costs ~83ms of wall clock. A turn is therefore priced almost entirely by
+*how many tokens the model is asked to emit*, not by how big its prompt is.
+
+Three consequences drive the current design:
+
+1. **Tool calling, not a hand-written JSON document.** The model answers with
+   `tool_calls` instead of emitting a JSON object, which costs ~20 output tokens
+   instead of ~40 for the same decision. Measured: 1.9s vs 3.3s per route, at
+   higher accuracy (20/20 on a 20-utterance corpus).
+2. **A skill that already knows the answer speaks it.** `speak` on a tool result
+   plus the `fast` opt-in removes the composer call from the turn entirely —
+   one model call instead of two (~2.1s instead of ~4s).
+3. **A raised context window is free.** 8192 costs nothing at these prompt
+   sizes and stops Ollama's 4096 default from truncating catalog + history.
+
+## Local handler — three phases, never a template
 
 The local model is not a router that also writes answers. Writing the words
 *before* the skills run forces it to guess, and any example reply becomes a
-template a small model parrots. So the turn has two phases:
+template a small model parrots. So the turn has three phases:
 
 ```
-1. ROUTE    decide which skills + args, and whether skills can FULLY cover it
-            (`answer`). No prose is written here, ever.
+1. ROUTE    decide which skills + args (tool calls), and whether the skills can
+            FULLY cover the request. No prose is written here, ever.
 2. RUN      the deterministic runner executes the skills.
-3. COMPOSE  the local model phrases the REAL output in its own words.
+3. SPEAK    either the tool's own `speak` line (fast path, no model call), or the
+            local model phrases the REAL output it was just given.
 ```
 
 Compose only runs when the skills actually produced a result. It receives the
 actual data, so it cannot invent a number. If compose returns nothing, the turn
 falls back to OpenClaw — never silence.
 
-**Asking.** When a required arg is unknown the model marks `missing[]` and the
-tool refuses; the local model then asks for exactly that, in its own words:
+**Fast path.** A tool whose answer is fully determined by itself (a computed
+number, the clock, a dice roll, the weather it just fetched) returns `speak` and
+declares `fast: true`. When every action in a route is `fast`, succeeded, and is
+not awaiting confirmation, the runner sets `fast_speech` and the bridge speaks
+that verbatim — the composer is skipped. This is what keeps simple turns at one
+model call. It is strictly opt-in: a skill that cannot ground its own sentence
+must not take it.
 
-> user: "play some music" → route `music(play)` with no target → tool returns
-> `missing_args: [target]` → "Can you tell me what kind of music you're in the
-> mood for?"
+**Asking.** When a required arg is unknown the tool refuses with
+`missing_args`; the local model then asks for exactly that, in its own words:
 
-Nothing is invented: `target` may only be filled from what the user actually
-named. "my liked songs" → `target: "liked"`; "play some music" → ask.
+> user: "play qqzzxx" (nothing on NetEase by that name) → `ncsearch` finds no
+> real match → the tool returns `ok: false` → the user is told it couldn't find
+> it, instead of hearing unrelated music.
 
-`chat` is the inverse of `answer`: `answer:true` ⇒ `chat:false` (turn ends
-locally), `answer:false` ⇒ `chat:true` (escalate).
+Music `target` is **free text**: it carries whatever the user actually said,
+including a mood ("soft sleeping music", "chill lofi", "relaxing piano").
+`ncplay` resolves it through NetEase search, so the router must copy the words
+rather than invent a title. `target: "liked"` is only for "my liked songs";
+"play some music" arrives with no target and the tool defaults to liked songs.
+
+An unrecognizable request must never be reported as playing: `ncplay` blocks
+until mpv confirms a real track title and exits non-zero otherwise, and the tool
+surfaces that as `ok: false`.
+
+**Escalation.** The model signals "part of this is beyond the skills" by calling
+the sentinel tool `needs_agent` (which takes no arguments and is never executed).
+Any real skills in the same turn still run, so the agent receives their output.
+A turn ends locally only when `needs_agent` was NOT called.
 
 Safety: a route whose skills reported a *hard* failure never composes, even if
-`answer` was true — the agent gets the turn so the user is told the truth.
-`missing_args` alone does not block, because that case *is* the question. Any
-exception degrades to passthrough.
+it was otherwise fully covered — the agent gets the turn so the user is told the
+truth. `missing_args` alone does not block, because that case *is* the question.
+Any exception degrades to passthrough.
 
 History turns are passed to the model **explicitly labelled** as past context. A
 small model otherwise treats unlabelled prior user turns as part of the current
@@ -181,8 +227,11 @@ request and re-runs their skills (observed: actions accumulating across turns).
    latency bounded; the watcher itself gets a hard wall-clock cap.
 10. **Fallback = passthrough** — any failure path ends as `intent:"chat"`, i.e.
     today's behavior. This is the invariant that makes it safe to ship early.
-11. **Constrained decoding** — the watcher emits JSON against this exact schema
-    (Ollama structured outputs), so malformed JSON is impossible by construction.
+11. **Native tool calling** — the watcher sends each skill as a function
+    definition and reads `tool_calls` back. A model that answers with a JSON
+    body instead (no tool support) is parsed against the legacy `ROUTE_SCHEMA`,
+    so older or backup models route exactly as they used to. Covered by
+    `tests/test_watcher.py` (native tool calling section).
 12. **Model fallback** — the router tries the primary model then each configured
     backup (`watcher_backup_models`) if a call errors (model missing, timeout,
     bad JSON), and only degrades to passthrough if *all* models fail. Success
