@@ -16,7 +16,7 @@ from .context import Context
 MANIFEST = "extension.json"
 HOOKS = (
     "on_startup", "on_shutdown", "on_transcript", "on_reply", "on_speak",
-    "on_task_created", "tools",
+    "on_task_created", "tools", "prompt",
 )
 
 

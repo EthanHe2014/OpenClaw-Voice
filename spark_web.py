@@ -1085,6 +1085,8 @@ def capture_from(buf, timeout_frames=None, preroll=None):
         if preroll: frames.extend(preroll)
         t0 = time.time()
         while time.time() - t0 < 6.0:
+            if _INTERRUPT.is_set():
+                return np.array([], dtype=np.int16)
             while buf.buf: frames.append(buf.buf.popleft())
             time.sleep(0.01)
         return np.concatenate(frames) if frames else np.array([], dtype=np.int16)
@@ -1094,6 +1096,10 @@ def capture_from(buf, timeout_frames=None, preroll=None):
     last_new_word_t = None   # set when the recognised text GROWS
     t0 = time.time()
     while time.time() - t0 < MAX_UTTER_S:
+        # Stop must cut capture immediately, not wait for the silence endpoint.
+        if _INTERRUPT.is_set():
+            add_event("INFO", "capture aborted (stopped)")
+            return np.array([], dtype=np.int16)
         got = False
         while buf.buf:
             a16 = buf.buf.popleft()

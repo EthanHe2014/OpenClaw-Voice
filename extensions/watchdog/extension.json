@@ -10,7 +10,8 @@
     "log"
   ],
   "hooks": [
-    "tools"
+    "tools",
+    "prompt"
   ],
   "config": {
     "battery_low": 20,
