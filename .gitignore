@@ -13,6 +13,10 @@ sr_test
 sr_test.swift
 
 # --- runtime state ---
+voice_routes.jsonl
+sr_multi
+models的替身
+*.bak.*
 voice_reply.txt
 voice_inbox.jsonl
 voice_processed.txt
