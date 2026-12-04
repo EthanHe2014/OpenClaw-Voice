@@ -52,10 +52,19 @@ def _status():
 
 def setup(ctx):
     ctx.log("music ready")
+    cfg = ctx.config or {}
 
     def do_music(args, ctx):
         cmd = (args.get("command") or "").strip().lower()
         target = (args.get("target") or "").strip()
+        if not cmd:
+            cmd = "play"
+            ctx.log("music: no command given, defaulting to play")
+        if cmd in ("play", "resume", "start") and not target:
+            liked = (cfg.get("liked_playlist_id") or "").strip()
+            if liked:
+                target = liked
+                ctx.log("music: no target given, using liked playlist")
 
         if cmd in ("play", "resume", "start"):
             # No target: the user said only "play some music". Default to their
