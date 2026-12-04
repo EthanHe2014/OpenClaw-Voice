@@ -1207,6 +1207,10 @@ def mic_loop():
         _sig = _device_signature(pa)
         _gen = mic_ctl_generation()
         _last_scan = 0.0
+        # Dead-device watchdog: a USB mic that was unplugged can leave the old
+        # stream "alive" but silent. Track the last frame we actually got and
+        # reopen the device if nothing arrives for 10s.
+        _last_frame = time.time()
         while True:                   # inner: read from the currently open device
             try:
                 raw = stream.read(CH, exception_on_overflow=False)
@@ -1214,6 +1218,7 @@ def mic_loop():
                 rms = float(np.sqrt(np.mean(a*a)))
                 _pred = model.predict(resample(a, NATIVE))
                 score = float(max(_pred.values()) if _pred else 0.0)
+                _last_frame = time.time()
                 with LOCK:
                     STATE["frames"] += 1
                     STATE["rms"] = rms; STATE["rms_peak"] = max(STATE["rms_peak"], rms)
@@ -1355,6 +1360,9 @@ def mic_loop():
             # is constructed. Re-using it here meant a device plugged in after
             # startup was never seen, so only a full restart picked it up. Rebuild
             # it on every scan: construction is ~50ms and this timer is 3s.
+            if time.time() - _last_frame > 10.0:
+                add_event("WARN", "mic went silent for 10s - reopening device")
+                break
             if time.time() - _last_scan > 3.0:
                 _last_scan = time.time()
                 fresh = None
