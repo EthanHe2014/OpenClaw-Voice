@@ -170,6 +170,35 @@ ROUTE_SCHEMA = {
 # parrots back. It is grounded in the real tool output and free to phrase it.
 # Kept short deliberately: this runs on EVERY locally-answered turn, so each
 # sentence of these instructions is a per-turn cost.
+PLAIN_ACTIONS = {
+    "music": "putting something on",
+    "volume": "changing the volume",
+    "sysvolume": "changing the volume",
+    "timer": "setting a timer",
+    "reminder": "setting a reminder",
+    "clock": "checking the time",
+    "weather": "checking the weather",
+    "screenshot": "taking a screenshot",
+    "app": "opening the app",
+    "calendar": "checking your calendar",
+    "note": "saving a note",
+    "todo": "updating your list",
+    "dnd": "switching focus mode",
+    "health": "checking the machine",
+    "timerun": "running the command",
+}
+
+
+def _plain_action_name(skill):
+    """Turn a skill id into words a person would say.
+
+    The composer is a 3B model. Handing it "music: done" made it answer
+    "Play command" - it echoed the raw token instead of describing anything.
+    Plain phrases give it something speakable to work from.
+    """
+    s = (skill or "").strip().lower()
+    return PLAIN_ACTIONS.get(s) or "what you asked for"
+
 COMPOSE_SYSTEM = (
     "You are Spark, a warm, quick-witted voice assistant talking out loud to "
     "Ethan. You already ran his request; the ACTUAL result is below.\n\n"
@@ -690,20 +719,32 @@ class Watcher:
                 out = "done"
             if isinstance(out, (dict, list)):
                 out = json.dumps(out, ensure_ascii=False)
-            parts.append(f"{r['skill']}: {out}")
+            # NEVER feed the model raw skill names: a weak 3B model echoes
+            # "music: done" back as "Play command". Describe what happened
+            # in plain words instead.
+            action = _plain_action_name(r.get("skill") or "")
+            parts.append(f"{action}: {out}")
         if not parts:
             return None
         user = (f"Ethan said: {transcript}\n\n"
-                f"The result you got:\n" + "\n".join(parts) +
-                "\n\nNow say it to him out loud.")
+                f"What actually happened:\n" + "\n".join(parts) +
+                "\n\nNow say it to him out loud, in your own words.")
         msgs = [{"role": "system", "content": COMPOSE_SYSTEM},
                 {"role": "user", "content": user}]
+        forbidden = ("music", "sysvolume", "timerun", "skill", "command", "tool")
         for model in self._models():
             try:
-                return self._plain(self._chat_text(model, msgs))
+                out = self._plain(self._chat_text(model, msgs)) or ""
             except Exception as e:
                 if self.verbose:
                     print(f"[watcher] compose {model} failed: {type(e).__name__}")
+                continue
+            # Guard: a raw skill name or the word "command" means the model
+            # echoed the input instead of speaking. Drop it and try the next
+            # model rather than saying "Play command" out loud.
+            low = out.lower()
+            if out and not any(w in low for w in forbidden):
+                return out
         return None
 
     def ask(self, transcript, missing):
