@@ -1,0 +1,20 @@
+{
+  "id": "watchdog",
+  "name": "Watchdog",
+  "version": "0.1.0",
+  "description": "Ambient code-based conditions checked on every tool call: low battery, hot GPU, full disk. Zero latency, zero model calls.",
+  "author": "Ethan",
+  "entry": "extension.py",
+  "enabled": true,
+  "scopes": [
+    "log"
+  ],
+  "hooks": [
+    "tools"
+  ],
+  "config": {
+    "battery_low": 20,
+    "cpu_hot": 85,
+    "disk_full": 90
+  }
+}

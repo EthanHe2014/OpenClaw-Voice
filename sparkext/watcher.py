@@ -471,7 +471,7 @@ class Watcher:
                 legacy = None
         return [], [], legacy
 
-    def route(self, transcript, skills, history=None):
+    def route(self, transcript, skills, history=None, ambient=None):
         """Return a ROUTE dict. Always returns something usable.
 
         Tries the primary model, then each backup, and only degrades to a plain
@@ -488,7 +488,14 @@ class Watcher:
         if not self.available():
             return _passthrough(transcript, "model offline")
 
-        msgs = [{"role": "system", "content": _TOOL_SYSTEM}]
+        # Ambient one-liners from extensions (e.g. "Watchdog: battery 12%") ride
+        # in the system message so the tiny router can answer "how much battery"
+        # without a tool call. They are appended AFTER the constant block, so
+        # Ollama's prefix cache still matches the fixable part.
+        _amb = [a for a in (ambient or []) if a]
+        sys_text = _TOOL_SYSTEM + ("\n\nLive machine state (factual, do not invent):\n"
+                                   + "\n".join(_amb) if _amb else "")
+        msgs = [{"role": "system", "content": sys_text}]
         for turn in (history or [])[-self.history:]:
             # Label prior turns explicitly. Unlabelled user messages make a small
             # model treat them as part of the current request and re-run their

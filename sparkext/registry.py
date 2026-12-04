@@ -148,6 +148,7 @@ def _validate_args(spec, args, now=None):
 class Registry:
     def __init__(self, emit=None, dedup=True, seen_max=512):
         self.skills = {}                # name -> Skill
+        self._ambient = []              # one-line prompt hooks from extensions
         self.emit = emit                # optional dashboard event callback
         self.dedup = dedup              # ignore a route id we already ran
         self.seen_max = seen_max
@@ -172,11 +173,30 @@ class Registry:
                         f"skill failed: {res.get('skill')} ({res.get('error')})")
         return res
 
+    def ambient(self):
+        """One-line ambient notes for the router prompt (regenerated each turn)."""
+        return list(getattr(self, "_ambient", []))
+
     def collect_from(self, manager):
         """Pull each extension's declared skills (via its `skills` hook)."""
         for ext in manager.extensions.values():
             if not ext.active:
                 continue
+            # Ambient prompt hooks: each may return a one-line factual note the
+            # router sees every turn (e.g. "Watchdog: battery 12%"). Kept tiny
+            # and stable so Ollama's prefix cache still works.
+            _env_hooks = None
+            try:
+                _env_hooks = ext.hooks.get("prompt")
+            except Exception:
+                _env_hooks = None
+            if _env_hooks:
+                try:
+                    _env = _env_hooks()
+                    if _env:
+                        self._ambient.append(str(_env))
+                except Exception:
+                    pass
             decls = ext.hooks.get("tools")
             if not decls:
                 continue

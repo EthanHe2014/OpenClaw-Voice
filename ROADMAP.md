@@ -32,9 +32,9 @@ Rules for builders:
 - [x] builder-A **reminder** — quick reminder via the task engine; tool `reminder(content=..., when=...)`
 - [ ] **search** — web search (network scope, needs key); tool `search(query=...)`
 - [x] builder-A **systemstats** — disk/battery/memory; tool `stats(what=disk|battery|mem|all)`
-- [ ] **focus** — Do Not Disturb / focus mode; tool `focus(on|off, minutes=...)`
+- [x] builder-fix **focus** — DND toggle + auto-off reminder; tool `dnd(state, minutes)`
 - [ ] **photos** — search the Photos library by description; tool `photo(query=...)`
-- [ ] **calendar** — read today's events; tool `calendar(range=today|tomorrow|week)`
+- [x] builder-fix **calendar** — local calendars via EventKit/JXA, read-only; tool `calendar(range, query)`
 - [ ] **mail** — unread count + quick summary (network scope); tool `mail(command=count|latest)`
 - [x] builder-A **dailybrief** — one-shot morning rundown combining clock+weather+tasks; tool `brief()`
 
@@ -76,3 +76,9 @@ Rules for builders:
 - [x] builder-C **translation** — done (v0.1.0, tools-only: translate text/to/from offline phrasebook)
 - [x] builder-C **skills panel** — done (dashboard /skills endpoint + panel: extensions, tools, scopes, hooks, health)
 - [x] dailybrief — done (v0.1.0, tools-only: clock + weather + pending tasks, fast path)
+
+- [x] builder-fix **watchdog** — code-only ambient conditions (battery/disk/CPU) fed into the router prompt; tool `health()`
+- [x] builder-fix **timerun** — run a shell command now or after delay; tool `timerun(command, delay_s)`
+- [x] builder-fix **re-listen** — dashboard button aborts the turn and listens again (`/select`)
+- [x] builder-fix **latency metrics** — per-turn stt/route/answer/tts timings (`/metrics` + panel)
+- [x] builder-fix **inbox_add** — extensions can schedule into the task inbox (`ctx.inbox_add`)

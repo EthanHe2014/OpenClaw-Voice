@@ -1,0 +1,12 @@
+{
+  "id": "timerun",
+  "name": "Timerun",
+  "version": "0.1.0",
+  "description": "Run a shell command now, or after an N-second delay, and report the exit code and output tail.",
+  "author": "Ethan",
+  "entry": "extension.py",
+  "enabled": true,
+  "scopes": ["log"],
+  "hooks": ["tools"],
+  "config": {"timeout": 60, "max_output": 1200}
+}

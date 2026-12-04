@@ -97,6 +97,26 @@ class Context:
                 return None
         return None
 
+    # -- task inbox --------------------------------------------------------
+    def inbox_add(self, content, when, speak=None, recurring=None,
+                  priority="medium"):
+        """Drop a reminder JSON into the task engine's inbox folder.
+
+        Same contract as the voice inbox (see TASKS_INBOX.md) but written
+        directly, so an extension can schedule something without a model turn.
+        Returns True when the file was written.
+        """
+        if not self._allowed("tasks"):
+            return self._refuse("tasks")
+        cb = self._host.get("inbox_add") if self._host else None
+        if cb:
+            try:
+                return cb(content, when, speak, recurring, priority)
+            except Exception as e:
+                self.emit("ERROR", f"[{self.id}] inbox_add: {e}")
+                return False
+        return False
+
     # -- dashboard routes --------------------------------------------------
     def register_route(self, path, handler):
         """Expose GET /ext/<id>/<path> on the dashboard server."""

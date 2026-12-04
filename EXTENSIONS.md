@@ -1,6 +1,6 @@
 # Spark Extensions — framework design
 
-Status: v1.0 (18 extensions live, fast path + arg schemas + skills panel shipped).
+Status: v1.1 (22 extensions live; fast path, arg schemas, skills panel, ambient prompt hooks shipped).
 Author: Spark + Ethan.
 
 ## Why

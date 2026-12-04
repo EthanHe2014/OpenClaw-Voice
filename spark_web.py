@@ -332,6 +332,27 @@ EXT_MGR = None
 BRIDGE = None
 EXT_REG = None
 
+
+def _inbox_add(content, when, speak=None, recurring=None, priority="medium"):
+    """Write ONE reminder JSON into voice_inbox/ for the task engine.
+    Extensions use this (via ctx.inbox_add) to schedule without a model turn."""
+    try:
+        from sparktasks.inbox import INBOX_DIR, ensure_dirs
+        ensure_dirs()
+        INBOX_DIR.mkdir(parents=True, exist_ok=True)
+        name = "%d-%d.json" % (int(time.time() * 1000), os.getpid())
+        payload = {"content": (content or "").strip(),
+                   "time": when,
+                   "recurring": recurring,
+                   "speak": (speak or content or "").strip(),
+                   "priority": priority if priority in ("high", "medium", "low") else "medium"}
+        with open(INBOX_DIR / name, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False)
+        return True
+    except Exception as e:
+        add_event("ERROR", f"inbox_add: {e}")
+        return False
+
 def add_event(kind, detail):
     with LOCK:
         STATE["events"].append({"t": time.strftime("%H:%M:%S"), "kind": kind, "detail": detail})
@@ -800,6 +821,7 @@ _think_stop = {"flag": False, "proc": None}
 _play = {"proc": None}                 # current afplay process (TTS or cue)
 _INTERRUPT = threading.Event()        # set by the Stop button to abandon the turn
 _HOOK = {"resp": None}               # in-flight hook response, so Stop can drop it
+_SELECT_LATCH = threading.Event()    # set by the Re-listen button to abort the turn and listen again
 
 
 def _play_file(path):
@@ -868,6 +890,24 @@ def do_stop():
         except Exception: pass
     with LOCK: STATE["state"] = "idle"
     add_event("STOP", "stopped by button")
+
+
+def do_select():
+    """Re-listen button: abort whatever the turn is doing (thinking hum, TTS,
+    in-flight webhook), then listen again without needing the wake word."""
+    _INTERRUPT.set()
+    stop_thinking_loop(force=True)
+    p = _play.get("proc")
+    if p is not None:
+        try: p.kill()
+        except Exception: pass
+    r = _HOOK.get("resp")
+    if r is not None:
+        try: r.close()
+        except Exception: pass
+    _SELECT_LATCH.set()
+    add_event("SELECT", "re-listening")
+    with LOCK: STATE["state"] = "listening"
 
 
 def play_cached(key):
@@ -1193,6 +1233,13 @@ def mic_loop():
                     _tcap = time.time()
                     _ack = threading.Thread(target=speak_ack, daemon=True)
                     _ack.start()
+                    # Re-listen latch: skip capture when the user asked to listen
+                    # again straight away (the previous turn was aborted).
+                    if _SELECT_LATCH.is_set():
+                        _SELECT_LATCH.clear()
+                        _ack.join(timeout=0.1)
+                        mkbuf.halt()
+                        continue
                     utt = capture_from(mkbuf)
                     _ack.join(timeout=0.1)
                     mkbuf.halt()
@@ -1247,6 +1294,13 @@ def mic_loop():
                         _wres = None
                     _t_route = time.time() - _t_route0
                     add_event("INFO", f"timing: stt {_t_stt:.2f}s  route {_t_route:.2f}s")
+                    _m = {"t": time.strftime("%H:%M:%S"),
+                          "stt": round(_t_stt, 2), "route": round(_t_route, 2),
+                          "answer": None, "tts": None,
+                          "source": "pending", "ok": True}
+                    with LOCK:
+                        STATE.setdefault("turns", []).append(_m)
+                        STATE["turns"] = STATE["turns"][-30:]
                     # Fast path (opt-in per skill): every action ran a `fast`
                     # skill and no prose was asked, so the tool's own output is
                     # spoken directly and the agent round-trip is skipped.
@@ -1267,7 +1321,15 @@ def mic_loop():
                         stop_thinking_loop()       # finish the current hum first
                     add_event("INFO", f"timing: answer {time.time()-_t_think0:.2f}s"
                               f" ({'local' if (_local or _fast) else 'agent'})")
+                    with LOCK:
+                        if STATE.get("turns"):
+                            STATE["turns"][-1]["answer"] = round(time.time()-_t_think0, 2)
+                            STATE["turns"][-1]["source"] = "local" if (_local or _fast) else "agent"
                     # Stop pressed mid-turn: abandon the reply, go straight back to idle.
+                    if _SELECT_LATCH.is_set():
+                        _SELECT_LATCH.clear()
+                        with LOCK: STATE["state"] = "idle"
+                        continue
                     if _INTERRUPT.is_set() or not reply:
                         with LOCK: STATE["state"] = "idle"
                         continue
@@ -1276,7 +1338,11 @@ def mic_loop():
                         STATE["last_reply"] = reply
                         STATE["state"] = "speaking"
                     add_event("REPLY", reply or "(empty)")
+                    _t_tts0 = time.time()
                     speak(reply)
+                    with LOCK:
+                        if STATE.get("turns"):
+                            STATE["turns"][-1]["tts"] = round(time.time()-_t_tts0, 2)
                     with LOCK: STATE["state"] = "idle"
             except Exception as e:
                 add_event("ERROR", str(e)); time.sleep(0.5)
@@ -1355,6 +1421,8 @@ td{padding:4px 8px;border-bottom:1px solid #16202f}
 .btn:hover{background:#132033;border-color:var(--cy)}
 .btn:active{transform:translateY(1px)}
 .btn.done{color:var(--gr);border-color:var(--gr)}
+#selbtn{color:var(--cy);border-color:#155e75;background:#0b1a22}
+#selbtn:hover{color:#fff;background:#0891b2;border-color:var(--cy);box-shadow:0 0 10px #22d3ee55}
 #stopbtn{color:#f87171;border-color:#7f1d1d;background:#1a0d0d}
 #stopbtn:hover{color:#fff;background:#dc2626;border-color:#ef4444;box-shadow:0 0 10px #ef4444,0 0 20px #ef444488}
 #stopbtn:active{transform:translateY(1px);box-shadow:0 0 6px #ef4444}
@@ -1376,10 +1444,12 @@ margin-right:8px;animation:p 1.4s infinite}@keyframes p{50%{opacity:.35}}
   <div class=pan><div class=lbl>wakeword score</div><div class=val id=score>0.00</div>
     <div class=bar><div class=fill id=scorefill></div></div>
     <div class=sub id=scorep>peak 0.00</div></div>
-  <div class=pan wide><div class=lbl>pipeline<button class=btn id=stopbtn>Stop</button><span class=copystat id=stopstat></span></div>
+  <div class=pan wide><div class=lbl>pipeline<button class=btn id=selbtn>Re-listen</button><button class=btn id=stopbtn>Stop</button><span class=copystat id=stopstat></span></div>
     <div class=val id=stage>idle</div>
     <div class=sub>last heard: <span id=tr>—</span></div>
     <div class=sub>spark said: <span id=rp>—</span></div></div>
+  <div class=pan wide><div class=lbl>latency <span id=latavg class=sub style="text-transform:none;letter-spacing:0"></span></div>
+    <table id=lat></table></div>
   <div class=pan wide><div class=lbl>recent events<button class=btn id=copyev>Copy events</button><span class=copystat id=copystat></span></div>
     <div id=evwrap style="user-select:text;-webkit-user-select:text"><table id=ev></table></div></div>
   <div class=pan wide><div class=lbl>tasks <span id=taskcount class=sub style="text-transform:none;letter-spacing:0"></span></div>
@@ -1416,6 +1486,21 @@ async function tick(){
     document.getElementById('stat').textContent='serving on http://127.0.0.1:8770';
     if(!_micInit){ try{ await loadMics(); }catch(e){} }
   }catch(e){document.getElementById('mic').textContent='disconnected: '+(e&&e.message?e.message:e);}
+  try{
+    const rm=await fetch('/metrics?'+Date.now(),{cache:'no-store'}); const mm=await rm.json();
+    const a=mm.avg||{};
+    const f=v=>(v===null||v===undefined)?'—':(v+'s');
+    document.getElementById('latavg').textContent='avg stt '+f(a.stt)+' · route '+f(a.route)+' · answer '+f(a.answer)+' · tts '+f(a.tts);
+    let lh='';
+    for(const t of (mm.turns||[]).slice().reverse()){
+      lh+='<tr><td class=k>'+String(t.t).replace(/</g,'&lt;')+'</td>'
+        +'<td class=k>stt '+f(t.stt)+'</td><td class=k>route '+f(t.route)+'</td>'
+        +'<td class=k>answer '+f(t.answer)+'</td><td class=k>tts '+f(t.tts)+'</td>'
+        +'<td class=k>'+String(t.source||'').replace(/</g,'&lt;')+'</td></tr>';
+    }
+    const le=document.getElementById('lat');
+    if(le._html!==lh){ le.innerHTML=lh||'<tr><td class=k>no turns yet</td></tr>'; le._html=lh; }
+  }catch(e){}
   try{
     const r2=await fetch('/tasks?'+Date.now(),{cache:'no-store'}); const t=await r2.json();
     document.getElementById('taskcount').textContent=t.today+' new today · '+t.count+' total';
@@ -1501,6 +1586,14 @@ _sb.addEventListener('click',async()=>{
   try{ await fetch('/stop?'+Date.now(),{cache:'no-store'}); _sb.textContent='Stopped'; _sb.classList.add('done'); st.textContent='thinking dropped, playback halted'; st.classList.add('show'); }
   catch(e){ _sb.textContent='Stop failed'; _sb.classList.add('done'); st.textContent=''; st.classList.remove('show'); }
   setTimeout(()=>{ _sb.textContent='Stop'; _sb.classList.remove('done'); st.classList.remove('show'); },1400);
+});
+const _lb=document.getElementById('selbtn');
+_lb.addEventListener('click',async()=>{
+  const st=document.getElementById('stopstat');
+  try{ await fetch('/select?'+Date.now(),{cache:'no-store'});
+    _lb.textContent='Listening'; _lb.classList.add('done'); st.textContent='turn aborted, listening again'; st.classList.add('show'); }
+  catch(e){ _lb.textContent='Failed'; st.textContent=''; st.classList.remove('show'); }
+  setTimeout(()=>{ _lb.textContent='Re-listen'; _lb.classList.remove('done'); st.classList.remove('show'); },1400);
 });
 const _cb=document.getElementById('copyev');
 _cb.addEventListener('click',async()=>{
@@ -1677,6 +1770,13 @@ class H(BaseHTTPRequestHandler):
             self.send_header("Cache-Control","no-store")
             self.send_header("Content-Length",str(len(body))); self.end_headers(); self.wfile.write(body)
             return
+        if path == "/select":
+            do_select()
+            body = b'{"ok":true}'
+            self.send_response(200); self.send_header("Content-Type","application/json")
+            self.send_header("Cache-Control","no-store")
+            self.send_header("Content-Length",str(len(body))); self.end_headers(); self.wfile.write(body)
+            return
         if path == "/stop":
             do_stop()
             body = b'{"ok":true}'
@@ -1709,6 +1809,22 @@ class H(BaseHTTPRequestHandler):
         if path == "/routes":
             routes, stats = read_routes()
             body = json.dumps({"routes": routes, "stats": stats}).encode()
+            self.send_response(200); self.send_header("Content-Type","application/json")
+            self.send_header("Cache-Control","no-store, no-cache, must-revalidate, max-age=0")
+            self.send_header("Content-Length",str(len(body))); self.end_headers(); self.wfile.write(body)
+            return
+        if path == "/metrics":
+            with LOCK:
+                turns = list(STATE.get("turns") or [])
+            def _avg(k):
+                v = [t[k] for t in turns if isinstance(t.get(k), (int, float))]
+                return round(sum(v)/len(v), 2) if v else None
+            body = json.dumps({
+                "turns": turns,
+                "avg": {"stt": _avg("stt"), "route": _avg("route"),
+                        "answer": _avg("answer"), "tts": _avg("tts")},
+                "count": len(turns),
+            }).encode()
             self.send_response(200); self.send_header("Content-Type","application/json")
             self.send_header("Cache-Control","no-store, no-cache, must-revalidate, max-age=0")
             self.send_header("Content-Length",str(len(body))); self.end_headers(); self.wfile.write(body)
@@ -1746,7 +1862,8 @@ def init_extensions():
         EXT_MGR = Manager(
             root=os.path.join(ROOT, "extensions"),
             data_root=os.path.join(ROOT, "data", "extensions"),
-            host={"emit": add_event, "speak": speak, "ask_agent": ask_spark},
+            host={"emit": add_event, "speak": speak, "ask_agent": ask_spark,
+                  "inbox_add": _inbox_add},
             emit=add_event)
         EXT_MGR.load_all(force=True)
         reg = Registry(emit=add_event).collect_from(EXT_MGR)

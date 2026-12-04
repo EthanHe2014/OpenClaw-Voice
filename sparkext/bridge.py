@@ -159,8 +159,21 @@ class Bridge:
             # 'unrelated' (or the model could not be reached): the user moved on,
             # so drop the pending route and let this turn route normally.
             self._pending = None
-        route = self.watcher.route(text, self.registry.catalog(),
-                                   history=ctx_history)
+        # Ambient extension notes (e.g. "Watchdog: battery 12%") are rebuilt every
+        # turn so the router always sees current machine state.
+        _amb = []
+        try:
+            if hasattr(self.registry, "ambient"):
+                _amb = self.registry.ambient()
+        except Exception:
+            _amb = []
+        try:
+            route = self.watcher.route(text, self.registry.catalog(),
+                                       history=ctx_history, ambient=_amb)
+        except TypeError:
+            # Older/custom watcher without ambient support: route plainly.
+            route = self.watcher.route(text, self.registry.catalog(),
+                                       history=ctx_history)
         # Record the turn for the NEXT one (after routing, so the current turn is
         # never duplicated into its own history).
         self.turns.add(text)

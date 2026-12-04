@@ -1,0 +1,20 @@
+{
+  "id": "calendar",
+  "name": "Calendar",
+  "version": "0.1.0",
+  "description": "Read today's / tomorrow's / this week's events from local macOS calendars (EventKit via JXA). READ-ONLY.",
+  "author": "Ethan",
+  "entry": "extension.py",
+  "enabled": true,
+  "scopes": [
+    "log"
+  ],
+  "hooks": [
+    "tools"
+  ],
+  "config": {
+    "timeout": 25,
+    "max_events": 12,
+    "calendars": []
+  }
+}

@@ -1,0 +1,19 @@
+{
+  "id": "focus",
+  "name": "Focus (Do Not Disturb)",
+  "version": "0.1.0",
+  "description": "Turn Do Not Disturb on/off, with an optional auto-off reminder scheduled through the task engine.",
+  "author": "Ethan",
+  "entry": "extension.py",
+  "enabled": true,
+  "scopes": [
+    "log",
+    "tasks"
+  ],
+  "hooks": [
+    "tools"
+  ],
+  "config": {
+    "default_minutes": 60
+  }
+}
